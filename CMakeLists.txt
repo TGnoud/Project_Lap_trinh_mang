@@ -33,6 +33,7 @@ endif()
 
 find_package(Threads REQUIRED)
 find_package(json-c CONFIG REQUIRED)
+find_package(SQLite3 REQUIRED)
 add_library(place_frame STATIC src/protocol/frame.c)
 target_include_directories(place_frame PUBLIC src)
 target_link_libraries(place_frame PUBLIC place_build_options PRIVATE json-c::json-c)
@@ -49,8 +50,14 @@ add_library(place_transport STATIC
 target_include_directories(place_transport PUBLIC src)
 target_link_libraries(place_transport PUBLIC place_build_options place_frame Threads::Threads)
 
+add_library(place_repository STATIC src/repository/db.c)
+target_include_directories(place_repository PUBLIC src)
+target_compile_definitions(place_repository PUBLIC
+    PLACES_MIGRATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/migrations")
+target_link_libraries(place_repository PUBLIC place_build_options SQLite::SQLite3)
+
 add_executable(place_server src/server/main.c)
-target_link_libraries(place_server PRIVATE place_config place_transport)
+target_link_libraries(place_server PRIVATE place_config place_transport place_repository)
 
 add_executable(place_cli src/client/main.c)
 target_link_libraries(place_cli PRIVATE place_config place_transport)
@@ -109,4 +116,9 @@ if(BUILD_TESTING)
     target_link_libraries(place_worker_test PRIVATE place_transport)
     add_test(NAME worker.unit COMMAND place_worker_test)
     set_tests_properties(worker.unit PROPERTIES LABELS "w1;unit" TIMEOUT 10)
+
+    add_executable(place_db_test tests/unit/db_test.c)
+    target_link_libraries(place_db_test PRIVATE place_repository)
+    add_test(NAME db.unit COMMAND place_db_test)
+    set_tests_properties(db.unit PROPERTIES LABELS "w1;unit" TIMEOUT 10)
 endif()
