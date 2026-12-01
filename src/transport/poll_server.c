@@ -1,28 +1,56 @@
 #include "transport/poll_server.h"
 
-#include "transport/connection.h"
 #include "transport/tcp.h"
 
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum { MAX_CLIENTS = 256, ACCEPT_QUOTA = 16, STOP_CHECK_MS = 1000 };
-
 static volatile sig_atomic_t stopping;
+
+static const char SERVER_BUSY_RESPONSE[] =
+    "{\"v\":1,\"type\":\"response\",\"ok\":false,"
+    "\"error\":{\"code\":\"SERVER_BUSY\",\"message\":\"Server busy\"}}";
 
 static void stop_server(int signal_number) {
     (void)signal_number;
     stopping = 1;
 }
 
-static void accept_clients(int listener, Connection clients[MAX_CLIENTS]) {
+int poll_server_init(PollServer *server, int listener) {
+    if (set_nonblocking(listener, 1) < 0) {
+        perror("fcntl");
+        return -1;
+    }
+    memset(server, 0, sizeof(*server));
+    server->listener = listener;
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        server->clients[i].fd = -1;
+    }
+    return 0;
+}
+
+void poll_server_stop(PollServer *server) {
+    server->stopping = true;
+}
+
+void poll_server_destroy(PollServer *server) {
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        if (server->clients[i].fd >= 0) {
+            connection_close(&server->clients[i]);
+        }
+    }
+}
+
+static void accept_clients(PollServer *server) {
     size_t slot = 0;
-    for (int i = 0; i < ACCEPT_QUOTA && !stopping; ++i) {
-        const int fd = accept(listener, NULL, NULL);
+    for (int i = 0; i < POLL_ACCEPT_QUOTA && !stopping && !server->stopping; ++i) {
+        const int fd = accept(server->listener, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) {
                 continue;
@@ -32,22 +60,28 @@ static void accept_clients(int listener, Connection clients[MAX_CLIENTS]) {
             }
             return;
         }
-        while (slot < MAX_CLIENTS && clients[slot].fd >= 0) {
+        while (slot < POLL_MAX_CLIENTS && server->clients[slot].fd >= 0) {
             ++slot;
         }
-        if (slot == MAX_CLIENTS || set_nonblocking(fd, 1) < 0) {
+        if (slot == POLL_MAX_CLIENTS || set_nonblocking(fd, 1) < 0) {
             close(fd);
             continue;
         }
-        clients[slot] = (Connection){.fd = fd};
+        server->clients[slot] = (Connection){
+            .fd = fd,
+            .connection_id = ++server->next_connection_id,
+        };
     }
 }
 
-static int poll_timeout(const Connection clients[MAX_CLIENTS], int64_t now) {
+static int poll_timeout(const PollServer *server, int64_t now, int max_wait_ms) {
     // Giới hạn chờ để xử lý cả SIGTERM ngay trước khi vào poll().
-    int64_t wait = STOP_CHECK_MS;
-    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-        const int64_t deadline = connection_deadline(&clients[i]);
+    int64_t wait = max_wait_ms >= 0 ? max_wait_ms : POLL_STOP_CHECK_MS;
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        if (server->clients[i].fd < 0) {
+            continue;
+        }
+        const int64_t deadline = connection_deadline(&server->clients[i]);
         if (deadline != 0 && deadline - now < wait) {
             wait = deadline - now;
         }
@@ -55,11 +89,126 @@ static int poll_timeout(const Connection clients[MAX_CLIENTS], int64_t now) {
     return wait > 0 ? (int)wait : 0;
 }
 
-int run_poll_server(int listener, const char *host, int port) {
-    if (set_nonblocking(listener, 1) < 0) {
-        perror("fcntl");
+static bool dispatch_to_worker(Connection *client, const char *body, size_t body_size,
+                               int64_t now, void *context) {
+    PollServer *server = context;
+    const PollRoute route = server->route_request != NULL
+                                ? server->route_request(body, body_size)
+                                : POLL_ROUTE_BUSINESS;
+    Worker *target = route == POLL_ROUTE_AUTH ? server->auth_worker : server->business_worker;
+    if (target != NULL && worker_submit(target, client->connection_id, body, body_size)) {
+        client->request_active = true;
+        if (route == POLL_ROUTE_AUTH) {
+            client->auth_job_active = true;
+            client->auth_deadline = now + WORKER_AUTH_BUDGET_MS;
+        }
+        return true;
+    }
+    return connection_queue_frame(client, SERVER_BUSY_RESPONSE,
+                                  sizeof(SERVER_BUSY_RESPONSE) - 1, now);
+}
+
+static void drain_worker_results(PollServer *server, Worker *worker, int64_t now) {
+    worker_drain_notify(worker);
+    WorkerMessage result;
+    while (worker_take_result(worker, &result)) {
+        for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+            Connection *client = &server->clients[i];
+            if (client->fd < 0 || client->connection_id != result.connection_id) {
+                continue;
+            }
+            client->request_active = false;
+            client->auth_job_active = false;
+            if (!connection_queue_frame(client, result.body, result.body_size, now)) {
+                connection_close(client);
+            }
+            break;
+        }
+        free(result.body);
+    }
+}
+
+// Vòng poll() theo dõi listener, pipe worker và socket client như bài 4-Chap4/chat_room_server.c.
+int poll_server_step(PollServer *server, int64_t now, int max_wait_ms) {
+    struct pollfd fds[POLL_MAX_CLIENTS + 3];
+    fds[0] = (struct pollfd){
+        .fd = (stopping || server->stopping) ? -1 : server->listener,
+        .events = POLLIN,
+    };
+    fds[1] = (struct pollfd){
+        .fd = server->business_worker != NULL ? worker_notify_fd(server->business_worker) : -1,
+        .events = POLLIN,
+    };
+    fds[2] = (struct pollfd){
+        .fd = server->auth_worker != NULL ? worker_notify_fd(server->auth_worker) : -1,
+        .events = POLLIN,
+    };
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        fds[i + 3] = (struct pollfd){
+            .fd = server->clients[i].fd,
+            .events = server->clients[i].fd >= 0 ? connection_events(&server->clients[i]) : 0,
+        };
+    }
+
+    const int wait = poll_timeout(server, now, max_wait_ms);
+    if (poll(fds, POLL_MAX_CLIENTS + 3, wait) < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        perror("poll");
+        return -1;
+    }
+    if (stopping || server->stopping) {
+        return 0;
+    }
+    if (wait != 0) {
+        now = monotonic_ms();
+        if (now < 0) {
+            perror("clock_gettime");
+            return -1;
+        }
+    }
+
+    const ConnectionDispatchFn dispatch =
+        (server->business_worker != NULL || server->auth_worker != NULL)
+            ? dispatch_to_worker
+            : NULL;
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        const short events = fds[i + 3].revents;
+        if (server->clients[i].fd >= 0 &&
+            (connection_expired(&server->clients[i], now) ||
+             (events != 0 &&
+              !connection_service_with_dispatch(&server->clients[i], events, now,
+                                                dispatch, server)))) {
+            connection_close(&server->clients[i]);
+        }
+    }
+
+    if (fds[1].revents & POLLIN) {
+        drain_worker_results(server, server->business_worker, now);
+    }
+    if (fds[2].revents & POLLIN) {
+        drain_worker_results(server, server->auth_worker, now);
+    }
+    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        fputs("Listening socket failed\n", stderr);
+        return -1;
+    }
+    if (fds[0].revents & POLLIN) {
+        accept_clients(server);
+    }
+    return 0;
+}
+
+int run_poll_server_with_workers(int listener, const char *host, int port,
+                                 Worker *business_worker, Worker *auth_worker) {
+    static PollServer server;
+    if (poll_server_init(&server, listener) < 0) {
         return 1;
     }
+    server.business_worker = business_worker;
+    server.auth_worker = auth_worker;
+
     stopping = 0;
     struct sigaction action = {.sa_handler = stop_server};
     sigemptyset(&action.sa_mask);
@@ -68,64 +217,25 @@ int run_poll_server(int listener, const char *host, int port) {
         return 1;
     }
 
-    Connection clients[MAX_CLIENTS] = {0};
-    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-        clients[i].fd = -1;
-    }
     printf("Listening on %s:%d\n", host, port);
     fflush(stdout);
     int status = 0;
-    // Listener và các socket client cùng nằm trong mảng pollfd như bài chat room.
     while (!stopping) {
-        struct pollfd fds[MAX_CLIENTS + 1] = {{.fd = listener, .events = POLLIN}};
-        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-            fds[i + 1].fd = clients[i].fd;
-            fds[i + 1].events = connection_events(&clients[i]);
-        }
-        const int64_t before = monotonic_ms();
-        if (before < 0) {
-            perror("clock_gettime");
-            status = 1;
-            break;
-        }
-        if (poll(fds, MAX_CLIENTS + 1, poll_timeout(clients, before)) < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("poll");
-            status = 1;
-            break;
-        }
-        if (stopping) {
-            break;
-        }
         const int64_t now = monotonic_ms();
         if (now < 0) {
             perror("clock_gettime");
             status = 1;
             break;
         }
-        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-            const short events = fds[i + 1].revents;
-            if (clients[i].fd >= 0 &&
-                (connection_expired(&clients[i], now) ||
-                 (events != 0 && !connection_service(&clients[i], events, now)))) {
-                connection_close(&clients[i]);
-            }
-        }
-        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            fputs("Listening socket failed\n", stderr);
+        if (poll_server_step(&server, now, POLL_STOP_CHECK_MS) < 0) {
             status = 1;
             break;
         }
-        if (fds[0].revents & POLLIN) {
-            accept_clients(listener, clients);
-        }
     }
-    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-        if (clients[i].fd >= 0) {
-            connection_close(&clients[i]);
-        }
-    }
+    poll_server_destroy(&server);
     return status;
+}
+
+int run_poll_server(int listener, const char *host, int port) {
+    return run_poll_server_with_workers(listener, host, port, NULL, NULL);
 }

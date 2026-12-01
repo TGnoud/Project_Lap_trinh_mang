@@ -4,7 +4,7 @@ Cập nhật ngày 23/11/2026. Kế hoạch 4 tuần dành cho CLI client và se
 
 ## 1. Phạm vi và tài liệu đã đọc
 
-Repo có tài liệu môn học và code mẫu C. Đã đọc **71 tệp .c/.h** trong `1-Chap1` đến `4-Chap4` (24/11/25/11 tệp), kể cả ví dụ trong `temp/`, cùng hai Makefile bài lab. D01 có CMake, cấu hình và unit test C. D02 có server và client TCP nhận một kết nối rồi đóng. D03 bổ sung frame JSON UTF-8 và demo echo. D04 chuyển server echo sang `poll()` non-blocking với RX, TX và deadline theo kết nối. [PROGRESS.md](PROGRESS.md) ghi các lần kiểm trên WSL. Worker, chức năng nghiệp vụ, migration và bài đo tải thuộc các task sau.
+Repo có tài liệu môn học và code mẫu C. Đã đọc **71 tệp .c/.h** trong `1-Chap1` đến `4-Chap4` (24/11/25/11 tệp), kể cả ví dụ trong `temp/`, cùng hai Makefile bài lab. D01 có CMake, cấu hình và unit test C. D02 có server và client TCP nhận một kết nối rồi đóng. D03 bổ sung frame JSON UTF-8 và demo echo trên kết nối đó. D04 chuyển server echo sang `poll()` non-blocking với RX, TX và deadline theo kết nối (`connection.c`, `poll_server.c`). D05 tách xử lý sang worker hữu hạn (256 nghiệp vụ, 128 xác thực) và báo hoàn tất về vòng `poll()` qua pipe non-blocking kèm `connection_id`. D06 thêm lược đồ SQLite 8 bảng, migration trước `listen()`, WAL, foreign keys và giao dịch. [PROGRESS.md](PROGRESS.md) ghi các lần kiểm trên WSL. Dispatcher `PING`, chức năng nghiệp vụ và bài đo tải còn phải triển khai.
 
 | Kiến thức | Giáo trình, theo số trang in | Code mẫu và ứng dụng |
 |---|---|---|
@@ -179,7 +179,7 @@ Các ID trong bảng là mục tiêu nghiệm thu. [PROGRESS.md](PROGRESS.md) gh
 
 Dùng chương trình unit test viết bằng C với `assert()` và đăng ký vào CTest. Giữ assertion hoạt động cả ở bản Release. Các ca contract và E2E có thể dùng chung bộ chạy Python với integration TCP. Test Python nhận binary từ đúng CMake build đang chạy. Đo line coverage của toàn bộ mã trong `src/`, gồm cả main, worker và CLI. Script kiểm báo cáo yêu cầu mọi tệp triển khai đều có số liệu và tỷ lệ dòng thực thi **lớn hơn 90%**. Branch coverage dùng để tham khảo. Dùng build sạch mỗi lượt và dừng subprocess sạch để flush counter.
 
-Chạy trên Linux/WSL với GCC, CMake, Python 3, gcovr và gói phát triển `libjson-c-dev`. CTest label `w1`–`w4` ghi tuần bắt đầu có test. Đặt `RUN_ID` mới cho mỗi lần đo.
+Chạy trên Linux/WSL với GCC, CMake, Python 3, gcovr, `libjson-c-dev` và `libsqlite3-dev`. CTest label `w1`–`w4` ghi tuần bắt đầu có test. Đặt `RUN_ID` mới cho mỗi lần đo.
 
 ```bash
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
@@ -193,7 +193,7 @@ gcovr -r . "build/coverage-$RUN_ID" --filter 'src/' --no-markers --txt --print-s
 python3 scripts/check_coverage_inventory.py "build/coverage-$RUN_ID/coverage.json"
 ```
 
-Dùng GCC/gcov cùng version. ASan/UBSan là tùy chọn khi cần tìm lỗi bộ nhớ. Kết quả đến D04 gồm cấu hình, socket, framing và nhiều kết nối echo qua `poll()`. Coverage của toàn bộ chức năng và benchmark sẽ được đo sau khi triển khai.
+Dùng GCC/gcov cùng version. ASan/UBSan là tùy chọn khi cần tìm lỗi bộ nhớ. Kết quả đến D06 gồm cấu hình, socket, framing, vòng `poll()` nhiều kết nối, worker hữu hạn qua pipe và lược đồ SQLite. Coverage của toàn bộ chức năng và benchmark sẽ được đo sau khi triển khai.
 
 ## 7. Đo tải TCP thật
 

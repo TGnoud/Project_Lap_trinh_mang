@@ -16,7 +16,7 @@ struct EchoFrame {
 
 short connection_events(const Connection *client) {
     short events = 0;
-    if (!client->read_eof && client->tx_bytes < TX_PAUSE_BYTES) {
+    if (!client->read_eof && !client->request_active && client->tx_bytes < TX_PAUSE_BYTES) {
         events |= POLLIN;
     }
     if (client->tx_first != NULL) {
@@ -26,11 +26,15 @@ short connection_events(const Connection *client) {
 }
 
 int64_t connection_deadline(const Connection *client) {
-    if (client->rx_deadline != 0 &&
-        (client->tx_deadline == 0 || client->rx_deadline < client->tx_deadline)) {
-        return client->rx_deadline;
+    int64_t nearest = client->rx_deadline;
+    if (client->tx_deadline != 0 && (nearest == 0 || client->tx_deadline < nearest)) {
+        nearest = client->tx_deadline;
     }
-    return client->tx_deadline;
+    if (!client->authenticated && client->auth_deadline != 0 &&
+        (nearest == 0 || client->auth_deadline < nearest)) {
+        nearest = client->auth_deadline;
+    }
+    return nearest;
 }
 
 bool connection_expired(const Connection *client, int64_t now) {
@@ -40,6 +44,10 @@ bool connection_expired(const Connection *client, int64_t now) {
     }
     if (client->tx_deadline != 0 && now >= client->tx_deadline) {
         fprintf(stderr, "TX stalled on fd %d\n", client->fd);
+        return true;
+    }
+    if (!client->authenticated && client->auth_deadline != 0 && now >= client->auth_deadline) {
+        fprintf(stderr, "Auth timeout on fd %d\n", client->fd);
         return true;
     }
     return false;
@@ -66,8 +74,12 @@ void connection_close(Connection *client) {
     *client = (Connection){.fd = -1};
 }
 
-static bool queue_echo(Connection *client, int64_t now) {
-    const size_t wire_size = FRAME_HEADER_SIZE + client->rx.body_size;
+bool connection_queue_frame(Connection *client, const char *body, size_t body_size, int64_t now) {
+    unsigned char header[FRAME_HEADER_SIZE];
+    if (!frame_encode_header(body_size, header)) {
+        return false;
+    }
+    const size_t wire_size = FRAME_HEADER_SIZE + body_size;
     const size_t allocation = sizeof(EchoFrame) + wire_size;
     if (allocation > TX_MAX_BYTES - client->tx_bytes) {
         fprintf(stderr, "TX limit on fd %d\n", client->fd);
@@ -80,8 +92,8 @@ static bool queue_echo(Connection *client, int64_t now) {
     }
     frame->next = NULL;
     frame->size = wire_size;
-    memcpy(frame->bytes, client->rx.header, FRAME_HEADER_SIZE);
-    memcpy(frame->bytes + FRAME_HEADER_SIZE, client->rx.body, client->rx.body_size);
+    memcpy(frame->bytes, header, FRAME_HEADER_SIZE);
+    memcpy(frame->bytes + FRAME_HEADER_SIZE, body, body_size);
     if (client->tx_last == NULL) {
         client->tx_first = frame;
         client->tx_deadline = now + TX_TIMEOUT_MS;
@@ -90,15 +102,23 @@ static bool queue_echo(Connection *client, int64_t now) {
     }
     client->tx_last = frame;
     client->tx_bytes += allocation;
+    return true;
+}
+
+static bool queue_echo(Connection *client, int64_t now) {
+    if (!connection_queue_frame(client, client->rx.body, client->rx.body_size, now)) {
+        return false;
+    }
     frame_reset(&client->rx);
     client->rx_deadline = 0;
     return true;
 }
 
-static bool read_frames(Connection *client, int64_t now) {
+static bool read_frames(Connection *client, int64_t now, ConnectionDispatchFn dispatch,
+                        void *context) {
     unsigned char buffer[4096];
     size_t quota = IO_QUOTA;
-    while (quota != 0 && client->tx_bytes < TX_PAUSE_BYTES) {
+    while (quota != 0 && !client->request_active && client->tx_bytes < TX_PAUSE_BYTES) {
         // Chỉ lấy phần còn thiếu, giữ frame tiếp theo trong bộ đệm TCP.
         const FrameReader *rx = &client->rx;
         size_t want = rx->header_used < FRAME_HEADER_SIZE
@@ -137,8 +157,18 @@ static bool read_frames(Connection *client, int64_t now) {
             fputs("Invalid frame\n", stderr);
             return false;
         }
-        if (status == FRAME_READY && !queue_echo(client, now)) {
-            return false;
+        if (status == FRAME_READY) {
+            if (dispatch != NULL) {
+                const bool ok = dispatch(client, client->rx.body, client->rx.body_size, now,
+                                         context);
+                frame_reset(&client->rx);
+                client->rx_deadline = 0;
+                if (!ok) {
+                    return false;
+                }
+            } else if (!queue_echo(client, now)) {
+                return false;
+            }
         }
     }
     return true;
@@ -176,16 +206,21 @@ static bool write_frames(Connection *client, int64_t now, bool hung_up) {
     return true;
 }
 
-bool connection_service(Connection *client, short events, int64_t now) {
+bool connection_service_with_dispatch(Connection *client, short events, int64_t now,
+                                      ConnectionDispatchFn dispatch, void *context) {
     if (events & (POLLERR | POLLNVAL)) {
         return false;
     }
     if ((events & (POLLIN | POLLHUP)) && (connection_events(client) & POLLIN) &&
-        !read_frames(client, now)) {
+        !read_frames(client, now, dispatch, context)) {
         return false;
     }
     if ((events & (POLLOUT | POLLHUP)) && !write_frames(client, now, events & POLLHUP)) {
         return false;
     }
-    return !client->read_eof || client->tx_first != NULL;
+    return !client->read_eof || client->tx_first != NULL || client->request_active;
+}
+
+bool connection_service(Connection *client, short events, int64_t now) {
+    return connection_service_with_dispatch(client, events, now, NULL, NULL);
 }

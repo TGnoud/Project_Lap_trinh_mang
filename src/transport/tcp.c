@@ -66,7 +66,7 @@ int open_listener(const char *host, uint16_t port) {
         close(listener);
         return -1;
     }
-    if (listen(listener, 5) == -1) {
+    if (listen(listener, SOMAXCONN) == -1) {
         perror("listen");
         close(listener);
         return -1;

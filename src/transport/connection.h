@@ -3,6 +3,8 @@
 
 #include "protocol/frame.h"
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
@@ -17,6 +19,7 @@ typedef struct EchoFrame EchoFrame;
 
 typedef struct {
     int fd;
+    uint64_t connection_id;
     FrameReader rx;
     EchoFrame *tx_first;
     EchoFrame *tx_last;
@@ -24,13 +27,23 @@ typedef struct {
     size_t tx_offset;
     int64_t rx_deadline;
     int64_t tx_deadline;
+    int64_t auth_deadline;
     bool read_eof;
+    bool request_active;
+    bool auth_job_active;
+    bool authenticated;
 } Connection;
+
+typedef bool (*ConnectionDispatchFn)(Connection *client, const char *body,
+                                     size_t body_size, int64_t now, void *context);
 
 // Khởi tạo bằng {.fd = fd}, với fd là socket non-blocking.
 short connection_events(const Connection *client);
 int64_t connection_deadline(const Connection *client);
 bool connection_expired(const Connection *client, int64_t now);
+bool connection_queue_frame(Connection *client, const char *body, size_t body_size, int64_t now);
+bool connection_service_with_dispatch(Connection *client, short events, int64_t now,
+                                      ConnectionDispatchFn dispatch, void *context);
 bool connection_service(Connection *client, short events, int64_t now);
 void connection_close(Connection *client);
 
