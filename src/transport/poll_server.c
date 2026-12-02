@@ -169,10 +169,10 @@ int poll_server_step(PollServer *server, int64_t now, int max_wait_ms) {
         }
     }
 
-    const ConnectionDispatchFn dispatch =
-        (server->business_worker != NULL || server->auth_worker != NULL)
-            ? dispatch_to_worker
-            : NULL;
+    ConnectionDispatchFn dispatch = server->dispatch_request;
+    if (dispatch == NULL && (server->business_worker != NULL || server->auth_worker != NULL)) {
+        dispatch = dispatch_to_worker;
+    }
     for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
         const short events = fds[i + 3].revents;
         if (server->clients[i].fd >= 0 &&
@@ -201,13 +201,15 @@ int poll_server_step(PollServer *server, int64_t now, int max_wait_ms) {
 }
 
 int run_poll_server_with_workers(int listener, const char *host, int port,
-                                 Worker *business_worker, Worker *auth_worker) {
+                                 Worker *business_worker, Worker *auth_worker,
+                                 ConnectionDispatchFn dispatch) {
     static PollServer server;
     if (poll_server_init(&server, listener) < 0) {
         return 1;
     }
     server.business_worker = business_worker;
     server.auth_worker = auth_worker;
+    server.dispatch_request = dispatch;
 
     stopping = 0;
     struct sigaction action = {.sa_handler = stop_server};
@@ -237,5 +239,5 @@ int run_poll_server_with_workers(int listener, const char *host, int port,
 }
 
 int run_poll_server(int listener, const char *host, int port) {
-    return run_poll_server_with_workers(listener, host, port, NULL, NULL);
+    return run_poll_server_with_workers(listener, host, port, NULL, NULL, NULL);
 }

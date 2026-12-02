@@ -1,10 +1,27 @@
 #include "config.h"
+#include "protocol/dispatcher.h"
 #include "repository/db.h"
 #include "transport/poll_server.h"
 #include "transport/tcp.h"
 #include "transport/worker.h"
 
+#include <json-c/json.h>
 #include <unistd.h>
+
+static bool handle_request(Connection *client, const char *body, size_t body_size,
+                           int64_t now, void *context) {
+    (void)context;
+    struct json_object *response = dispatch_request(body, body_size);
+    if (response == NULL) {
+        return false;
+    }
+    size_t size;
+    const char *json = json_object_to_json_string_length(response, JSON_C_TO_STRING_PLAIN,
+                                                        &size);
+    const bool queued = json != NULL && connection_queue_frame(client, json, size, now);
+    json_object_put(response);
+    return queued;
+}
 
 int main(int argc, char *argv[]) {
     Config config;
@@ -47,7 +64,7 @@ int main(int argc, char *argv[]) {
     }
 
     const int result = run_poll_server_with_workers(
-        listener, config.host, port, &business_worker, &auth_worker);
+        listener, config.host, port, &business_worker, &auth_worker, handle_request);
     worker_destroy(&auth_worker);
     worker_destroy(&business_worker);
     close(listener);

@@ -1,17 +1,58 @@
 #include "transport/frame_io.h"
+#include "transport/tcp.h"
 
 #include <errno.h>
-#include <stdio.h>
+#include <limits.h>
+#include <poll.h>
 #include <sys/socket.h>
 
-static int send_all(int fd, const void *data, size_t size) {
-    const unsigned char *bytes = data;
-    while (size > 0) {
-        const ssize_t sent = send(fd, bytes, size, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR) {
-            continue;
+// Chờ socket có hạn như bài 3-Chap3/udp_client.c, dùng cùng deadline cho cả frame.
+static bool wait_for_io(int fd, short events, int64_t deadline_ms) {
+    if (deadline_ms == 0) {
+        return true;
+    }
+    struct pollfd event = {.fd = fd, .events = events};
+    for (;;) {
+        const int64_t now = monotonic_ms();
+        if (now < 0) {
+            return false;
         }
-        if (sent <= 0) {
+        if (now >= deadline_ms) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        const int64_t remaining = deadline_ms - now;
+        const int ready = poll(&event, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
+        if (ready > 0) {
+            return true;
+        }
+        if (ready < 0 && errno != EINTR) {
+            return false;
+        }
+    }
+}
+
+static bool retry_io(int64_t deadline_ms) {
+    return errno == EINTR ||
+           (deadline_ms != 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+}
+
+static int send_all(int fd, const void *data, size_t size, int64_t deadline_ms) {
+    const unsigned char *bytes = data;
+    const int flags = MSG_NOSIGNAL | (deadline_ms != 0 ? MSG_DONTWAIT : 0);
+    while (size > 0) {
+        if (!wait_for_io(fd, POLLOUT, deadline_ms)) {
+            return -1;
+        }
+        const ssize_t sent = send(fd, bytes, size, flags);
+        if (sent < 0) {
+            if (retry_io(deadline_ms)) {
+                continue;
+            }
+            return -1;
+        }
+        if (sent == 0) {
+            errno = EIO;
             return -1;
         }
         bytes += sent;
@@ -20,35 +61,42 @@ static int send_all(int fd, const void *data, size_t size) {
     return 0;
 }
 
-int send_frame(int fd, const char *body, size_t body_size) {
+int send_frame_until(int fd, const char *body, size_t body_size, int64_t deadline_ms) {
     unsigned char header[FRAME_HEADER_SIZE];
     if (!frame_encode_header(body_size, header)) {
         errno = EINVAL;
         return -1;
     }
-    if (send_all(fd, header, sizeof(header)) < 0) {
+    if (send_all(fd, header, sizeof(header), deadline_ms) < 0) {
         return -1;
     }
-    return send_all(fd, body, body_size);
+    return send_all(fd, body, body_size, deadline_ms);
 }
 
-int receive_frame(int fd, FrameInput *input) {
+int send_frame(int fd, const char *body, size_t body_size) {
+    return send_frame_until(fd, body, body_size, 0);
+}
+
+int receive_frame_until(int fd, FrameInput *input, int64_t deadline_ms) {
     frame_reset(&input->reader);
+    const int flags = deadline_ms != 0 ? MSG_DONTWAIT : 0;
     for (;;) {
         if (input->offset == input->size) {
-            const ssize_t received = recv(fd, input->bytes, sizeof(input->bytes), 0);
+            if (!wait_for_io(fd, POLLIN, deadline_ms)) {
+                return -1;
+            }
+            const ssize_t received = recv(fd, input->bytes, sizeof(input->bytes), flags);
             if (received < 0) {
-                if (errno == EINTR) {
+                if (retry_io(deadline_ms)) {
                     continue;
                 }
-                perror("recv");
                 return -1;
             }
             if (received == 0) {
                 if (frame_at_boundary(&input->reader)) {
                     return 0;
                 }
-                fputs("Incomplete frame at EOF\n", stderr);
+                errno = EPROTO;
                 return -1;
             }
             input->size = (size_t)received;
@@ -63,8 +111,12 @@ int receive_frame(int fd, FrameInput *input) {
             return 1;
         }
         if (status == FRAME_ERROR) {
-            fputs("Invalid frame\n", stderr);
+            errno = EPROTO;
             return -1;
         }
     }
+}
+
+int receive_frame(int fd, FrameInput *input) {
+    return receive_frame_until(fd, input, 0);
 }

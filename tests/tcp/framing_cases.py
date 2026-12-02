@@ -2,45 +2,26 @@
 
 import socket
 import struct
-import subprocess
 import sys
 
-from socket_demo import running_server
+from socket_demo import assert_ping, encode, ping_request, read_exact, running_server
 
 
-def encode(body):
-    return struct.pack("!I", len(body)) + body
-
-
-def read_exact(sock, size):
-    data = bytearray()
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-        assert chunk, f"EOF after {len(data)} of {size} bytes"
-        data.extend(chunk)
-    return bytes(data)
-
-
-def receive(sock):
-    size, = struct.unpack("!I", read_exact(sock, 4))
-    assert 0 < size <= 65536, size
-    return read_exact(sock, size)
-
-
-def tcp_cases(server_path, cli_path):
-    body = '{"x":"café"}'.encode()
+def tcp_cases(server_path):
+    body = ping_request("café")
     wire = encode(body)
     with running_server(server_path) as (port, _):
         with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-            for chunk in (wire[:1], wire[1:3], wire[3:-3], wire[-3:]):
+            utf8_split = wire.index("é".encode()) + 1
+            for chunk in (wire[:1], wire[1:3], wire[3:utf8_split], wire[utf8_split:]):
                 sock.sendall(chunk)
-            assert receive(sock) == body
+            assert_ping(sock, "café")
 
-            second = b'{"x":2}'
-            largest = b"{}" + b" " * 65534
+            second = ping_request("coalesced")
+            largest = ping_request("max-frame").ljust(65536)
             sock.sendall(encode(second) + encode(largest))
-            assert receive(sock) == second
-            assert receive(sock) == largest
+            assert_ping(sock, "coalesced")
+            assert_ping(sock, "max-frame")
             sock.shutdown(socket.SHUT_WR)
             assert sock.recv(1) == b""
 
@@ -58,29 +39,6 @@ def tcp_cases(server_path, cli_path):
                 sock.sendall(invalid)
                 sock.shutdown(socket.SHUT_WR)
                 assert sock.recv(1) == b"", invalid
-
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        listener.settimeout(5)
-        port = listener.getsockname()[1]
-        with subprocess.Popen(
-            [cli_path, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True,
-        ) as client:
-            try:
-                sock, _ = listener.accept()
-                with sock:
-                    sock.settimeout(5)
-                    sample = '{"message":"Xin chào"}'.encode()
-                    assert receive(sock) == sample
-                    sock.sendall(encode(sample.replace(b"Xin", b"Hoi")))
-                _, errors = client.communicate(timeout=5)
-                assert client.returncode == 1, errors
-                assert "Missing or mismatched echo frame" in errors, errors
-            finally:
-                if client.poll() is None:
-                    client.kill()
 
 
 def contract_cases(server_path):

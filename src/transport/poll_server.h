@@ -27,6 +27,7 @@ typedef struct {
     bool stopping;
     Worker *business_worker;
     Worker *auth_worker;
+    ConnectionDispatchFn dispatch_request;
     PollRouteFn route_request;
     Connection clients[POLL_MAX_CLIENTS];
 } PollServer;
@@ -39,6 +40,7 @@ int poll_server_step(PollServer *server, int64_t now, int max_wait_ms);
 // Caller owns listener. The loop closes every accepted socket before returning.
 int run_poll_server(int listener, const char *host, int port);
 int run_poll_server_with_workers(int listener, const char *host, int port,
-                                 Worker *business_worker, Worker *auth_worker);
+                                 Worker *business_worker, Worker *auth_worker,
+                                 ConnectionDispatchFn dispatch);
 
 #endif

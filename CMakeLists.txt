@@ -39,6 +39,10 @@ add_library(place_frame STATIC src/protocol/frame.c)
 target_include_directories(place_frame PUBLIC src)
 target_link_libraries(place_frame PUBLIC place_build_options PRIVATE json-c::json-c)
 
+add_library(place_dispatcher STATIC src/protocol/dispatcher.c)
+target_include_directories(place_dispatcher PUBLIC src)
+target_link_libraries(place_dispatcher PUBLIC place_build_options json-c::json-c)
+
 add_library(place_config STATIC src/config.c)
 target_include_directories(place_config PUBLIC src)
 target_link_libraries(place_config PUBLIC place_build_options)
@@ -59,13 +63,16 @@ target_compile_definitions(place_repository PUBLIC
 target_link_libraries(place_repository PUBLIC place_build_options SQLite::SQLite3)
 
 add_executable(place_server src/server/main.c)
-target_link_libraries(place_server PRIVATE place_config place_transport place_repository)
+target_link_libraries(place_server PRIVATE place_config place_transport place_repository place_dispatcher)
 
 add_executable(place_cli src/client/main.c)
-target_link_libraries(place_cli PRIVATE place_config place_transport)
+target_link_libraries(place_cli PRIVATE place_config place_transport json-c::json-c)
 
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+    add_executable(place_echo_test_server tests/tcp/echo_server.c)
+    target_link_libraries(place_echo_test_server PRIVATE place_config place_transport)
 
     add_executable(place_config_test tests/unit/config_test.c)
     target_link_libraries(place_config_test PRIVATE place_config)
@@ -110,21 +117,33 @@ if(BUILD_TESTING)
 
     add_test(NAME frame.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/framing_cases.py" tcp
-        "$<TARGET_FILE:place_server>" "$<TARGET_FILE:place_cli>")
+        "$<TARGET_FILE:place_server>")
     add_test(NAME frame.contract COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/framing_cases.py" contract
-        "$<TARGET_FILE:place_server>")
+        "$<TARGET_FILE:place_echo_test_server>")
     set_tests_properties(frame.tcp frame.contract PROPERTIES LABELS w1 TIMEOUT 30)
 
     add_test(NAME transport.poll.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/poll_cases.py"
-        "$<TARGET_FILE:place_server>")
+        "$<TARGET_FILE:place_server>" "$<TARGET_FILE:place_echo_test_server>")
     set_tests_properties(transport.poll.tcp PROPERTIES LABELS w1 TIMEOUT 60)
 
     add_executable(place_worker_test tests/unit/worker_test.c)
     target_link_libraries(place_worker_test PRIVATE place_transport)
     add_test(NAME worker.unit COMMAND place_worker_test)
     set_tests_properties(worker.unit PROPERTIES LABELS "w1;unit" TIMEOUT 10)
+
+    add_executable(place_dispatcher_test tests/unit/dispatcher_test.c)
+    target_link_libraries(place_dispatcher_test PRIVATE place_dispatcher)
+    target_compile_options(place_dispatcher_test PRIVATE -UNDEBUG)
+    target_link_options(place_dispatcher_test PRIVATE -Wl,--wrap=time)
+    add_test(NAME dispatcher.unit COMMAND place_dispatcher_test)
+    set_tests_properties(dispatcher.unit PROPERTIES LABELS "w1;unit" TIMEOUT 10)
+
+    add_test(NAME ping.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/ping_cases.py"
+        "$<TARGET_FILE:place_server>" "$<TARGET_FILE:place_cli>")
+    set_tests_properties(ping.tcp PROPERTIES LABELS w1 TIMEOUT 30)
 
     add_executable(place_db_test tests/unit/db_test.c)
     target_link_libraries(place_db_test PRIVATE place_repository)

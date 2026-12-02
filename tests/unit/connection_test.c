@@ -168,6 +168,27 @@ static void test_blocking_cli_framing(void) {
     assert(close(peer) == 0);
 }
 
+static void test_timed_cli_framing(void) {
+    int peer;
+    Connection client = open_pair(&peer);
+    const int64_t now = monotonic_ms();
+    assert(now > 0);
+    assert(send_frame_until(peer, "{}", 2, now) == -1 && errno == ETIMEDOUT);
+
+    const int64_t deadline = now + 2000;
+    interrupt_send = true;
+    assert(send_frame_until(peer, "{}", 2, deadline) == 0 && !interrupt_send);
+    FrameInput input = {0};
+    interrupt_recv = true;
+    assert(receive_frame_until(client.fd, &input, deadline) == 1 && !interrupt_recv);
+    assert(input.reader.body_size == 2 && memcmp(input.reader.body, "{}", 2) == 0);
+
+    assert(close(peer) == 0);
+    assert(send_frame_until(client.fd, "{}", 2, deadline) == -1 && errno == EPIPE);
+    frame_reset(&input.reader);
+    connection_close(&client);
+}
+
 static void test_bad_listener(void) {
     assert(run_poll_server(-1, "127.0.0.1", 0) == 1);
     int pipe_fds[2];
@@ -182,6 +203,7 @@ int main(void) {
     test_rx_timeout_and_hangup();
     test_tx_queue();
     test_blocking_cli_framing();
+    test_timed_cli_framing();
     test_bad_listener();
     return 0;
 }

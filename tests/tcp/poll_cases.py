@@ -7,8 +7,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from framing_cases import encode, receive
-from socket_demo import running_server
+from socket_demo import assert_ping, encode, ping_request, receive, running_server
 
 
 MAX_CLIENTS = 256
@@ -36,10 +35,18 @@ def echo(port):
         assert client.recv(1) == b""
 
 
+def ping(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+        client.sendall(encode(ping_request("fast")))
+        client.shutdown(socket.SHUT_WR)
+        assert_ping(client, "fast")
+        assert client.recv(1) == b""
+
+
 def rx_cases(server_path):
     with running_server(server_path, "RX frame timeout") as (port, server):
         baseline = fd_count(server)
-        wire = encode(b'{"slow":true}')
+        wire = encode(ping_request("slow"))
         with (
             socket.create_connection(("127.0.0.1", port), timeout=13) as header,
             socket.create_connection(("127.0.0.1", port), timeout=13) as body,
@@ -48,13 +55,13 @@ def rx_cases(server_path):
             header.sendall(wire[:2])
             body.sendall(wire[:-1])
             wait_for_fds(server, baseline + 2, 3)
-            echo(port)
+            ping(port)
             assert time.monotonic() - started < 10
             assert header.recv(1) == b""
             assert body.recv(1) == b""
             assert time.monotonic() - started >= 9.5
         wait_for_fds(server, baseline, 3)
-        echo(port)
+        ping(port)
         wait_for_fds(server, baseline, 3)
 
 
@@ -129,25 +136,25 @@ def capacity_case(server_path):
     with ExitStack() as sockets:
         with running_server(server_path) as (port, server):
             baseline = fd_count(server)
-            body = b'{"active":true}'
+            body = ping_request("active")
             live = []
             for _ in range(MAX_CLIENTS):
                 client = sockets.enter_context(
                     socket.create_connection(("127.0.0.1", port), timeout=3)
                 )
                 client.sendall(encode(body))
-                assert receive(client) == body
+                assert_ping(client, "active")
                 live.append(client)
             wait_for_fds(server, baseline + MAX_CLIENTS, 3)
             with socket.create_connection(("127.0.0.1", port), timeout=3) as rejected:
                 assert rejected.recv(1) == b""
             live[0].close()
             wait_for_fds(server, baseline + MAX_CLIENTS - 1, 3)
-            echo(port)
+            ping(port)
             # Các kết nối còn lại vẫn mở khi fixture gửi SIGTERM.
 
 
 if __name__ == "__main__":
     rx_cases(sys.argv[1])
-    tx_cases(sys.argv[1])
+    tx_cases(sys.argv[2])
     capacity_case(sys.argv[1])
