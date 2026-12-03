@@ -15,7 +15,7 @@ static bool string_is(struct json_object *value, const char *expected) {
 }
 
 /* json-c takes ownership on success. */
-static bool add_field(struct json_object *object, const char *key, struct json_object *value) {
+bool dispatch_add_field(struct json_object *object, const char *key, struct json_object *value) {
     if (value != NULL && json_object_object_add(object, key, value) == 0) {
         return true;
     }
@@ -27,15 +27,15 @@ static struct json_object *make_response(struct json_object *id, bool ok,
                                          struct json_object *detail) {
     struct json_object *response = json_object_new_object();
     if (detail == NULL || response == NULL ||
-        !add_field(response, "v", json_object_new_int(1)) ||
-        !add_field(response, "type", json_object_new_string("response")) ||
-        !add_field(response, "request_id", json_object_get(id)) ||
-        !add_field(response, "ok", json_object_new_boolean(ok))) {
+        !dispatch_add_field(response, "v", json_object_new_int(1)) ||
+        !dispatch_add_field(response, "type", json_object_new_string("response")) ||
+        !dispatch_add_field(response, "request_id", json_object_get(id)) ||
+        !dispatch_add_field(response, "ok", json_object_new_boolean(ok))) {
         json_object_put(detail);
         json_object_put(response);
         return NULL;
     }
-    if (!add_field(response, ok ? "data" : "error", detail)) {
+    if (!dispatch_add_field(response, ok ? "data" : "error", detail)) {
         json_object_put(response);
         return NULL;
     }
@@ -48,8 +48,8 @@ struct json_object *dispatch_success(struct json_object *id, struct json_object 
 
 struct json_object *dispatch_error(struct json_object *id, const char *code, const char *message) {
     struct json_object *error = json_object_new_object();
-    if (error == NULL || !add_field(error, "code", json_object_new_string(code)) ||
-        !add_field(error, "message", json_object_new_string(message))) {
+    if (error == NULL || !dispatch_add_field(error, "code", json_object_new_string(code)) ||
+        !dispatch_add_field(error, "message", json_object_new_string(message))) {
         json_object_put(error);
         return NULL;
     }
@@ -68,7 +68,7 @@ static struct json_object *ping(struct json_object *id, struct json_object *payl
         return dispatch_error(id, "INTERNAL_ERROR", "Server time is unavailable");
     }
     struct json_object *data = json_object_new_object();
-    if (data == NULL || !add_field(data, "server_time", json_object_new_string(server_time))) {
+    if (data == NULL || !dispatch_add_field(data, "server_time", json_object_new_string(server_time))) {
         json_object_put(data);
         return NULL;
     }
@@ -105,6 +105,8 @@ static struct json_object *dispatch_object(struct json_object *request, Dispatch
         {"AUTH.LOGIN", COMMAND_LOGIN, NULL},
         {"AUTH.RESUME", COMMAND_RESUME, NULL},
         {"AUTH.LOGOUT", COMMAND_LOGOUT, NULL},
+        {"PLACE.LIST", COMMAND_PLACE_LIST, NULL},
+        {"PLACE.GET", COMMAND_PLACE_GET, NULL},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {

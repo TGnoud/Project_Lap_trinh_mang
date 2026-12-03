@@ -1,6 +1,7 @@
 #include "server/account_dispatch.h"
 
 #include "protocol/dispatcher.h"
+#include "protocol/place.h"
 #include "service/account.h"
 #include "service/session.h"
 #include "transport/tcp.h"
@@ -10,11 +11,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool place_command(RequestCommand command) {
+    return command == COMMAND_PLACE_LIST || command == COMMAND_PLACE_GET;
+}
+
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
                             int64_t now, void *context) {
     DispatchRequest request = dispatch_request(body, body_size);
     if (request.command != COMMAND_LOCAL) {
-        const PollRoute route = request.command == COMMAND_ME ? POLL_ROUTE_BUSINESS : POLL_ROUTE_AUTH;
+        const PollRoute route = request.command == COMMAND_ME || place_command(request.command)
+                              ? POLL_ROUTE_BUSINESS : POLL_ROUTE_AUTH;
         if (poll_submit_request(context, client, route, body, body_size, now)) {
             dispatch_release(&request);
             return true;
@@ -30,20 +36,12 @@ bool handle_server_request(Connection *client, const char *body, size_t body_siz
     return queued;
 }
 
-static bool add_profile_field(struct json_object *data, const char *key, struct json_object *value) {
-    if (value != NULL && json_object_object_add(data, key, value) == 0) {
-        return true;
-    }
-    json_object_put(value);
-    return false;
-}
-
 static struct json_object *profile_reply(struct json_object *id, const AccountProfile *profile) {
     struct json_object *data = json_object_new_object();
     if (data == NULL ||
-        !add_profile_field(data, "user_id", json_object_new_int64(profile->user_id)) ||
-        !add_profile_field(data, "username", json_object_new_string(profile->username)) ||
-        !add_profile_field(data, "created_at", json_object_new_string(profile->created_at))) {
+        !dispatch_add_field(data, "user_id", json_object_new_int64(profile->user_id)) ||
+        !dispatch_add_field(data, "username", json_object_new_string(profile->username)) ||
+        !dispatch_add_field(data, "created_at", json_object_new_string(profile->created_at))) {
         json_object_put(data);
         return NULL;
     }
@@ -69,9 +67,9 @@ static struct json_object *session_reply(struct json_object *id, const SessionRe
                                          const char *token) {
     struct json_object *data = json_object_new_object();
     if (data == NULL ||
-        !add_profile_field(data, "user_id", json_object_new_int64(session->user_id)) ||
-        !add_profile_field(data, "expires_at", json_object_new_string(session->expires_at)) ||
-        (token != NULL && !add_profile_field(data, "token", json_object_new_string(token)))) {
+        !dispatch_add_field(data, "user_id", json_object_new_int64(session->user_id)) ||
+        !dispatch_add_field(data, "expires_at", json_object_new_string(session->expires_at)) ||
+        (token != NULL && !dispatch_add_field(data, "token", json_object_new_string(token)))) {
         json_object_put(data);
         return NULL;
     }
@@ -85,6 +83,8 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_LOGIN] = "AUTH.LOGIN",
         [COMMAND_RESUME] = "AUTH.RESUME",
         [COMMAND_LOGOUT] = "AUTH.LOGOUT",
+        [COMMAND_PLACE_LIST] = "PLACE.LIST",
+        [COMMAND_PLACE_GET] = "PLACE.GET",
     };
     return names[command];
 }
@@ -228,6 +228,46 @@ static struct json_object *account_reply(sqlite3 *db, const DispatchRequest *req
     return dispatch_error(request->id, account_status_code(status), "Account request failed");
 }
 
+static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *request,
+                                       const WorkerMessage *job, const AccountRequest *metadata) {
+    const bool single = request->command == COMMAND_PLACE_GET;
+    char id[PLACE_UUID_SIZE + 1];
+    PlaceFilter filter;
+    const bool valid = single ? place_get_request(request->payload, id)
+                              : place_list_request(request->payload, &filter);
+    AccountStatus status = ACCOUNT_INVALID_PAYLOAD;
+    struct json_object *reply = NULL;
+    if (valid) {
+        PlaceRow rows[PLACE_MAX_LIMIT + 1];
+        size_t count;
+        status = place_read(db, job->identity.session_id, metadata->user_id, single ? id : NULL,
+                            single ? NULL : &filter, rows, &count);
+        if (status == ACCOUNT_OK && single) {
+            reply = place_get_response(request->id, rows);
+            if (reply == NULL) {
+                status = ACCOUNT_INTERNAL_ERROR;
+            }
+        } else if (status == ACCOUNT_OK) {
+            status = place_list_response(request->id, rows, count, (size_t)filter.limit, &reply);
+        }
+    }
+    if (status == ACCOUNT_OK) {
+        char utc[ACCOUNT_UTC_SIZE];
+        if (account_format_utc(time(NULL), utc)) {
+            status = account_audit_success(db, metadata, utc);
+        } else {
+            status = ACCOUNT_INTERNAL_ERROR;
+        }
+    } else {
+        account_reject(db, metadata, status);
+    }
+    if (status == ACCOUNT_OK) {
+        return reply;
+    }
+    json_object_put(reply);
+    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+}
+
 bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *context) {
     DispatchRequest request = dispatch_request(job->body, job->body_size);
     if (request.command != COMMAND_LOCAL) {
@@ -239,9 +279,13 @@ bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *c
             .request_id_size = json_object_get_string_len(request.id),
             .action = command_name(request.command),
         };
-        request.response = request.command == COMMAND_REGISTER || request.command == COMMAND_ME
-            ? account_reply(worker->db, &request, job, &metadata)
-            : auth_reply(worker, &request, metadata, job, result);
+        if (place_command(request.command)) {
+            request.response = place_reply(worker->db, &request, job, &metadata);
+        } else if (request.command == COMMAND_REGISTER || request.command == COMMAND_ME) {
+            request.response = account_reply(worker->db, &request, job, &metadata);
+        } else {
+            request.response = auth_reply(worker, &request, metadata, job, result);
+        }
     }
     size_t size;
     const char *json = json_object_to_json_string_length(request.response,

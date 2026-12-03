@@ -1,0 +1,180 @@
+"""PLACE-01 and the place-read portion of ACL-01 over loopback TCP."""
+
+import json
+import sqlite3
+import sys
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+from account_cases import check_error, check_profile, registration, reply
+from session_cases import check_login, connect, login, resume, token_hash, wire
+from socket_demo import receive, running_server
+
+
+UTC = "2026-12-03T09:00:00Z"
+PAGE_CAP = 60 * 1024
+
+
+def uuid(number):
+    return f"a0000000-0000-4000-8000-{number:012x}"
+
+
+def user(sock, name):
+    sock.sendall(registration(f"register-{name}", name))
+    profile = check_profile(reply(sock, f"register-{name}"), name)
+    return check_login(login(sock, f"login-{name}", name), profile["user_id"])
+
+
+def fixtures(db, alice, bob):
+    db.execute("PRAGMA foreign_keys = ON")
+    insert = """INSERT INTO places
+                (id,owner_id,name,address,category,note,version,created_at,updated_at,deleted_at)
+                VALUES(?,?,?,?,?,?,?, ?,?,?)"""
+    rows = [
+        (1, alice, "Cà phê A", "12 Hà Nội", "FOOD", "ghi\0chú", 2, None),
+        (2, alice, "Địa điểm đã xóa", "12", "COFFEE", "", 2, UTC),
+        (3, alice, "Cà phê B", "14", "COFFEE", "", 1, None),
+        (4, alice, "Áo khoác", "15", "FASHION", "", 1, None),
+        (6, bob, "Bản gốc của Bob", "16", "COFFEE", "", 1, None),
+    ]
+    rows += [(i, alice, "Phim", "17", "CINEMA", "", 1, None) for i in range(20, 45)]
+    rows += [(i, bob, "Rạp của Bob", "18", "CINEMA", "", 1, None) for i in range(60, 112)]
+    note = "\x01" * 1800 + "á" * 100
+    rows += [(i, alice, "Mục dài", "19", "OTHER", note, 1, None) for i in range(120, 134)]
+    db.executemany(insert, (
+        (uuid(i), owner, name, address, cat, note, version, UTC, UTC, deleted)
+        for i, owner, name, address, cat, note, version, deleted in rows
+    ))
+    share = db.execute("""INSERT INTO shares(sender_id,recipient_id,source_place_id,source_version,
+                         snapshot_json,created_at) VALUES(?,?,?,?,?,?)""",
+                       (bob, alice, uuid(6), 1, "{}", UTC)).lastrowid
+    db.execute("""INSERT INTO places(id,owner_id,name,address,category,created_at,updated_at,
+                  source_type,source_share_id,shared_by) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+               (uuid(7), alice, "Bản sao nhận từ Bob", "16", "COFFEE", UTC, UTC, "SHARED", share, "bob"))
+    db.commit()
+    return share
+
+
+def request(sock, request_id, command, payload):
+    sock.sendall(wire(request_id, command, payload))
+    raw = receive(sock)
+    response = json.loads(raw)
+    assert response["v"] == 1 and response["type"] == "response"
+    assert response["request_id"] == request_id
+    if command == "PLACE.LIST" and response["ok"]:
+        assert len(raw) <= PAGE_CAP
+    return response
+
+
+def get(sock, key, place_id):
+    return request(sock, key, "PLACE.GET", {"place_id": place_id})
+
+
+def listing(sock, key, **filters):
+    response = request(sock, key, "PLACE.LIST", filters)
+    assert response["ok"] is True and "error" not in response
+    page = response["data"]
+    assert page.keys() == {"items", "next_cursor"}
+    return page
+
+
+def ids(page):
+    return [item["id"] for item in page["items"]]
+
+
+def check_access(alice, bob, share):
+    own = get(alice, "own", uuid(1).upper())
+    assert own["ok"] is True and own["data"] == {"place": {
+        "id": uuid(1), "name": "Cà phê A", "address": "12 Hà Nội", "category": "FOOD",
+        "note": "ghi\0chú", "version": 2, "source_type": "OWN", "created_at": UTC, "updated_at": UTC,
+    }}
+    copy = get(alice, "copy", uuid(7))["data"]["place"]
+    assert copy["source_type"] == "SHARED" and copy["source_share_id"] == share
+    assert copy["shared_by"] == "bob"
+    for sock, key, place_id in (
+        (alice, "foreign-original", uuid(6)), (bob, "foreign-copy", uuid(7)),
+        (alice, "deleted", uuid(2)), (alice, "missing", uuid(1000)),
+    ):
+        check_error(get(sock, key, place_id), "NOT_FOUND")
+
+    assert ids(listing(alice, "food", category="FOOD")) == [uuid(1)]
+    shared = listing(alice, "shared", source_type="SHARED")
+    assert shared == listing(alice, "combined", category="COFFEE", source_type="SHARED")
+    assert shared == {"items": [copy], "next_cursor": None}
+    assert listing(bob, "no-shares", source_type="SHARED") == {"items": [], "next_cursor": None}
+    assert ids(listing(alice, "own-coffee", category="COFFEE", source_type="OWN")) == [uuid(3)]
+    assert ids(listing(alice, "after-deleted", after_id=uuid(2).upper(), limit=1)) == [uuid(3)]
+    assert ids(listing(alice, "after-foreign", after_id=uuid(6), limit=1)) == [uuid(7)]
+
+
+def check_pages(alice, bob):
+    first = listing(alice, "default", category="CINEMA")
+    assert ids(first) == [uuid(i) for i in range(20, 40)] and first["next_cursor"] == uuid(39)
+    tail = listing(alice, "tail", category="CINEMA", after_id=first["next_cursor"])
+    assert ids(tail) == [uuid(i) for i in range(40, 45)] and tail["next_cursor"] is None
+    full = listing(bob, "limit-50", category="CINEMA", limit=50)
+    assert ids(full) == [uuid(i) for i in range(60, 110)] and full["next_cursor"] == uuid(109)
+    assert ids(listing(bob, "last-two", category="CINEMA", after_id=full["next_cursor"])) == [
+        uuid(110), uuid(111),
+    ]
+
+    page = listing(alice, "long-0", category="OTHER", limit=50)
+    received = ids(page)
+    assert 0 < len(received) < 14 and page["next_cursor"] == received[-1]
+    for index in range(1, 14):
+        if page["next_cursor"] is None:
+            break
+        page = listing(alice, f"long-{index}", category="OTHER", limit=50,
+                       after_id=page["next_cursor"])
+        received += ids(page)
+    assert page["next_cursor"] is None
+    assert received == [uuid(i) for i in range(120, 134)]
+    check_error(request(alice, "q" * 60600, "PLACE.LIST", {"category": "OTHER"}),
+                "VALIDATION_ERROR")
+
+
+def run(server_path, db_path):
+    with running_server(server_path, error="Account audit write failed", db_path=db_path) as (port, _):
+        with connect(port) as alice, connect(port) as bob, connect(port) as anon, \
+                closing(sqlite3.connect(db_path)) as db:
+            check_error(request(anon, "anonymous", "PLACE.LIST", {}), "AUTH_REQUIRED")
+            check_error(get(anon, "anonymous-get", uuid(1)), "AUTH_REQUIRED")
+            a = user(alice, "alice")
+            b = user(bob, "bob")
+            share = fixtures(db, a["user_id"], b["user_id"])
+            check_access(alice, bob, share)
+            check_pages(alice, bob)
+            check_error(request(alice, "spoof-list", "PLACE.LIST", {"owner_id": b["user_id"]}),
+                        "VALIDATION_ERROR")
+            check_error(request(alice, "spoof-get", "PLACE.GET",
+                                {"owner_id": b["user_id"], "place_id": uuid(6)}), "VALIDATION_ERROR")
+
+            db.execute("BEGIN IMMEDIATE")
+            check_error(request(alice, "busy-audit", "PLACE.LIST", {}), "DB_BUSY")
+            db.rollback()
+            db.execute("UPDATE sessions SET expires_at='2000-01-01T00:00:00Z' WHERE token_hash=?",
+                       (token_hash(a["token"]),))
+            db.execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (UTC, token_hash(b["token"])))
+            db.commit()
+            check_error(get(alice, "expired", uuid(1)), "SESSION_EXPIRED")
+            check_error(request(bob, "revoked", "PLACE.LIST", {}), "SESSION_REVOKED")
+            audit = db.execute("SELECT request_id,user_id,action,result_code FROM activity_log").fetchall()
+            assert ("anonymous", None, "PLACE.LIST", "AUTH_REQUIRED") in audit
+            assert ("own", a["user_id"], "PLACE.GET", "OK") in audit
+            assert ("foreign-original", a["user_id"], "PLACE.GET", "NOT_FOUND") in audit
+            assert ("combined", a["user_id"], "PLACE.LIST", "OK") in audit
+            assert ("spoof-list", a["user_id"], "PLACE.LIST", "VALIDATION_ERROR") in audit
+            assert ("expired", a["user_id"], "PLACE.GET", "SESSION_EXPIRED") in audit
+            assert ("revoked", b["user_id"], "PLACE.LIST", "SESSION_REVOKED") in audit
+
+    with running_server(server_path, db_path=db_path) as (port, _):
+        with connect(port) as bob, connect(port) as stale:
+            check_error(resume(stale, "revoked-restart", b["token"]), "SESSION_REVOKED")
+            check_login(login(bob, "fresh", "bob"), b["user_id"])
+            assert get(bob, "persisted", uuid(6))["data"]["place"]["name"] == "Bản gốc của Bob"
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="places-read-") as temp_dir:
+        run(sys.argv[1], Path(temp_dir) / "places.db")

@@ -1,6 +1,7 @@
 #ifndef PLACES_DISPATCHER_H
 #define PLACES_DISPATCHER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 struct json_object;
@@ -12,6 +13,8 @@ typedef enum {
     COMMAND_LOGIN,
     COMMAND_RESUME,
     COMMAND_LOGOUT,
+    COMMAND_PLACE_LIST,
+    COMMAND_PLACE_GET,
 } RequestCommand;
 
 typedef struct {
@@ -26,6 +29,9 @@ typedef struct {
  * A local command with a NULL response asks the reactor to close. */
 DispatchRequest dispatch_request(const char *body, size_t body_size);
 void dispatch_release(DispatchRequest *request);
+
+/* Adds a non-NULL value and consumes its reference even on failure. */
+bool dispatch_add_field(struct json_object *object, const char *key, struct json_object *value);
 
 /* The success response takes ownership of data even on failure. */
 struct json_object *dispatch_success(struct json_object *id, struct json_object *data);

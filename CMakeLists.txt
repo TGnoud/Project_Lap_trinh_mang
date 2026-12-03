@@ -57,14 +57,16 @@ add_library(place_transport STATIC
 target_include_directories(place_transport PUBLIC src)
 target_link_libraries(place_transport PUBLIC place_build_options place_frame Threads::Threads)
 
-add_library(place_repository STATIC src/repository/db.c src/repository/account.c src/repository/session.c)
+add_library(place_repository STATIC
+    src/repository/db.c src/repository/account.c src/repository/session.c src/repository/place.c)
 target_include_directories(place_repository PUBLIC src)
 target_compile_definitions(place_repository PUBLIC
     PLACES_MIGRATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/migrations")
 target_link_libraries(place_repository PUBLIC place_build_options SQLite::SQLite3)
 
 add_library(place_account STATIC
-    src/service/account.c src/service/session.c src/service/auth_rate.c src/server/account_dispatch.c)
+    src/service/account.c src/service/session.c src/service/auth_rate.c src/service/place.c
+    src/protocol/place.c src/server/account_dispatch.c)
 target_link_libraries(place_account PUBLIC place_repository place_transport place_dispatcher OpenSSL::Crypto)
 
 add_executable(place_server src/server/main.c)
@@ -174,4 +176,13 @@ if(BUILD_TESTING)
     add_test(NAME session.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/session_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(session.tcp PROPERTIES LABELS w2 TIMEOUT 120)
+
+    add_executable(place_place_test tests/unit/place_test.c)
+    target_link_libraries(place_place_test PRIVATE place_account)
+    add_test(NAME place.unit COMMAND place_place_test)
+    set_tests_properties(place.unit PROPERTIES LABELS "w2;unit" TIMEOUT 15)
+
+    add_test(NAME place.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/place_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(place.tcp PROPERTIES LABELS w2 TIMEOUT 30)
 endif()

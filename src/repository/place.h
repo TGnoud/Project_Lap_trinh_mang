@@ -1,0 +1,48 @@
+#ifndef PLACES_REPOSITORY_PLACE_H
+#define PLACES_REPOSITORY_PLACE_H
+
+#include "repository/db.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    PLACE_UUID_SIZE = 36,
+    PLACE_DEFAULT_LIMIT = 20,
+    PLACE_MAX_LIMIT = 50,
+    PLACE_NAME_MAX = 200,
+    PLACE_ADDRESS_MAX = 500,
+    PLACE_NOTE_MAX = 2000,
+};
+
+typedef struct {
+    const char *category;
+    const char *source_type;
+    char after_id[PLACE_UUID_SIZE + 1];
+    int limit;
+} PlaceFilter;
+
+typedef struct {
+    char id[PLACE_UUID_SIZE + 1];
+    char name[PLACE_NAME_MAX + 1];
+    char address[PLACE_ADDRESS_MAX + 1];
+    char category[8];
+    char note[PLACE_NOTE_MAX + 1];
+    char source_type[7];
+    char created_at[40];
+    char updated_at[40];
+    char shared_by[33];
+    int name_size;
+    int address_size;
+    int note_size;
+    int shared_by_size;
+    int64_t version;
+    int64_t source_share_id;
+} PlaceRow;
+
+/* rows must have space for filter->limit + 1 entries, including one lookahead. */
+DbStatus place_select_page(sqlite3 *db, int64_t owner, const PlaceFilter *filter,
+                           PlaceRow *rows, size_t *count);
+DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *row, size_t *count);
+
+#endif
