@@ -3,6 +3,7 @@
 #include "transport/tcp.h"
 
 #include <errno.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -47,10 +48,12 @@ void poll_server_destroy(PollServer *server) {
     }
 }
 
-static void accept_clients(PollServer *server) {
+static void accept_clients(PollServer *server, int64_t now) {
     size_t slot = 0;
     for (int i = 0; i < POLL_ACCEPT_QUOTA && !stopping && !server->stopping; ++i) {
-        const int fd = accept(server->listener, NULL, NULL);
+        struct sockaddr_in peer = {0};
+        socklen_t peer_size = sizeof(peer);
+        const int fd = accept(server->listener, (struct sockaddr *)&peer, &peer_size);
         if (fd < 0) {
             if (errno == EINTR) {
                 continue;
@@ -70,6 +73,8 @@ static void accept_clients(PollServer *server) {
         server->clients[slot] = (Connection){
             .fd = fd,
             .connection_id = ++server->next_connection_id,
+            .peer_ipv4 = peer.sin_addr.s_addr,
+            .auth_deadline = server->dispatch_request != NULL ? now + AUTH_IDLE_TIMEOUT_MS : 0,
         };
     }
 }
@@ -78,7 +83,7 @@ static int poll_timeout(const PollServer *server, int64_t now, int max_wait_ms) 
     // Giới hạn chờ để xử lý cả SIGTERM ngay trước khi vào poll().
     int64_t wait = max_wait_ms >= 0 ? max_wait_ms : POLL_STOP_CHECK_MS;
     for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
-        if (server->clients[i].fd < 0) {
+        if (server->clients[i].fd < 0 || server->clients[i].session_suspended) {
             continue;
         }
         const int64_t deadline = connection_deadline(&server->clients[i]);
@@ -92,7 +97,10 @@ static int poll_timeout(const PollServer *server, int64_t now, int max_wait_ms) 
 bool poll_submit_request(PollServer *server, Connection *client, PollRoute route,
                          const char *body, size_t body_size, int64_t now) {
     Worker *target = route == POLL_ROUTE_AUTH ? server->auth_worker : server->business_worker;
-    if (target != NULL && worker_submit(target, client->connection_id, client->user_id, body, body_size)) {
+    const WorkerIdentity identity = {
+        .user_id = client->user_id, .session_id = client->session_id, .peer_ipv4 = client->peer_ipv4,
+    };
+    if (target != NULL && worker_submit(target, client->connection_id, identity, body, body_size)) {
         client->request_active = true;
         if (route == POLL_ROUTE_AUTH) {
             client->auth_job_active = true;
@@ -116,26 +124,85 @@ static bool dispatch_to_worker(Connection *client, const char *body, size_t body
                                   sizeof(SERVER_BUSY_RESPONSE) - 1, now);
 }
 
+static void finish_revocation(PollServer *server, int64_t session_id) {
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        Connection *client = &server->clients[i];
+        if (client->fd >= 0 && client->session_id == session_id) {
+            connection_close(client);
+        }
+    }
+}
+
+static void close_client(PollServer *server, Connection *client) {
+    if (client->close_after_tx) {
+        finish_revocation(server, client->session_id);
+    } else {
+        connection_close(client);
+    }
+}
+
+static Connection *find_client(PollServer *server, uint64_t id) {
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        Connection *client = &server->clients[i];
+        if (client->fd >= 0 && client->connection_id == id && !client->session_suspended) {
+            return client;
+        }
+    }
+    return NULL;
+}
+
+static void apply_revocation(PollServer *server, Connection *requester, const WorkerMessage *result,
+                             int64_t now) {
+    const int64_t session_id = result->identity.session_id;
+    if (requester == NULL || requester->session_id != session_id || result->body == NULL ||
+        connection_expired(requester, now) ||
+        !connection_queue_frame(requester, result->body, result->body_size, now)) {
+        finish_revocation(server, session_id);
+        return;
+    }
+    requester->request_active = false;
+    requester->auth_job_active = false;
+    requester->auth_deadline = 0;
+    requester->close_after_tx = true;
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        Connection *client = &server->clients[i];
+        if (client != requester && client->fd >= 0 && client->session_id == session_id) {
+            client->session_suspended = true;
+        }
+    }
+}
+
+static void apply_result(PollServer *server, const WorkerMessage *result, int64_t now) {
+    Connection *client = find_client(server, result->connection_id);
+    if (result->effect == WORKER_REVOKE_SESSION) {
+        apply_revocation(server, client, result, now);
+        return;
+    }
+    if (client == NULL || client->close_after_tx) {
+        return;
+    }
+    if (result->body == NULL || connection_expired(client, now) ||
+        !connection_queue_frame(client, result->body, result->body_size, now)) {
+        close_client(server, client);
+        return;
+    }
+    client->request_active = false;
+    if (result->effect == WORKER_ATTACH_SESSION) {
+        client->session_id = result->identity.session_id;
+        client->user_id = result->identity.user_id;
+    }
+    if (client->auth_job_active) {
+        client->auth_deadline = client->user_id == 0 && server->dispatch_request != NULL
+                                ? now + AUTH_IDLE_TIMEOUT_MS : 0;
+    }
+    client->auth_job_active = false;
+}
+
 static void drain_worker_results(PollServer *server, Worker *worker, int64_t now) {
     worker_drain_notify(worker);
     WorkerMessage result;
     while (worker_take_result(worker, &result)) {
-        for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
-            Connection *client = &server->clients[i];
-            if (client->fd < 0 || client->connection_id != result.connection_id) {
-                continue;
-            }
-            client->request_active = false;
-            if (client->auth_job_active) {
-                client->auth_deadline = 0;
-            }
-            client->auth_job_active = false;
-            if (result.body == NULL ||
-                !connection_queue_frame(client, result.body, result.body_size, now)) {
-                connection_close(client);
-            }
-            break;
-        }
+        apply_result(server, &result, now);
         free(result.body);
     }
 }
@@ -156,9 +223,10 @@ int poll_server_step(PollServer *server, int64_t now, int max_wait_ms) {
         .events = POLLIN,
     };
     for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        const Connection *client = &server->clients[i];
         fds[i + 3] = (struct pollfd){
-            .fd = server->clients[i].fd,
-            .events = server->clients[i].fd >= 0 ? connection_events(&server->clients[i]) : 0,
+            .fd = client->session_suspended ? -1 : client->fd,
+            .events = client->fd >= 0 ? connection_events(client) : 0,
         };
     }
 
@@ -181,33 +249,35 @@ int poll_server_step(PollServer *server, int64_t now, int max_wait_ms) {
         }
     }
 
+    // LOGIN, RESUME và LOGOUT hoàn tất FIFO trên cùng worker.
+    if (fds[2].revents & POLLIN) {
+        drain_worker_results(server, server->auth_worker, now);
+    }
+    if (fds[1].revents & POLLIN) {
+        drain_worker_results(server, server->business_worker, now);
+    }
+
     ConnectionDispatchFn dispatch = server->dispatch_request;
     if (dispatch == NULL && (server->business_worker != NULL || server->auth_worker != NULL)) {
         dispatch = dispatch_to_worker;
     }
     for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
         const short events = fds[i + 3].revents;
-        if (server->clients[i].fd >= 0 &&
-            (connection_expired(&server->clients[i], now) ||
+        Connection *client = &server->clients[i];
+        if (client->fd >= 0 && !client->session_suspended &&
+            (connection_expired(client, now) ||
              (events != 0 &&
-              !connection_service_with_dispatch(&server->clients[i], events, now,
-                                                dispatch, server)))) {
-            connection_close(&server->clients[i]);
+              !connection_service_with_dispatch(client, events, now, dispatch, server)))) {
+            close_client(server, client);
         }
     }
 
-    if (fds[1].revents & POLLIN) {
-        drain_worker_results(server, server->business_worker, now);
-    }
-    if (fds[2].revents & POLLIN) {
-        drain_worker_results(server, server->auth_worker, now);
-    }
     if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
         fputs("Listening socket failed\n", stderr);
         return -1;
     }
     if (fds[0].revents & POLLIN) {
-        accept_clients(server);
+        accept_clients(server, now);
     }
     return 0;
 }

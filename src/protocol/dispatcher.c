@@ -102,6 +102,9 @@ static struct json_object *dispatch_object(struct json_object *request, Dispatch
         {"PING", COMMAND_LOCAL, ping},
         {"AUTH.REGISTER", COMMAND_REGISTER, NULL},
         {"ACCOUNT.ME", COMMAND_ME, NULL},
+        {"AUTH.LOGIN", COMMAND_LOGIN, NULL},
+        {"AUTH.RESUME", COMMAND_RESUME, NULL},
+        {"AUTH.LOGOUT", COMMAND_LOGOUT, NULL},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {

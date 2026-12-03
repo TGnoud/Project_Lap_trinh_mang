@@ -10,6 +10,7 @@
 enum {
     RX_TIMEOUT_MS = 10000,
     TX_TIMEOUT_MS = 15000,
+    AUTH_IDLE_TIMEOUT_MS = 15000,
     TX_PAUSE_BYTES = 128 * 1024,
     TX_MAX_BYTES = 256 * 1024,
     IO_QUOTA = 64 * 1024,
@@ -21,6 +22,8 @@ typedef struct {
     int fd;
     uint64_t connection_id;
     int64_t user_id; /* Positive only when the server has attached a session. */
+    int64_t session_id;
+    uint32_t peer_ipv4;
     FrameReader rx;
     EchoFrame *tx_first;
     EchoFrame *tx_last;
@@ -32,6 +35,8 @@ typedef struct {
     bool read_eof;
     bool request_active;
     bool auth_job_active;
+    bool session_suspended;
+    bool close_after_tx;
 } Connection;
 
 typedef bool (*ConnectionDispatchFn)(Connection *client, const char *body,

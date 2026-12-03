@@ -2,6 +2,12 @@
 #define PLACES_ACCOUNT_DISPATCH_H
 
 #include "transport/poll_server.h"
+#include "service/auth_rate.h"
+
+typedef struct {
+    sqlite3 *db;
+    AuthRate *rate;
+} AccountWorkerContext;
 
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
                             int64_t now, void *context);

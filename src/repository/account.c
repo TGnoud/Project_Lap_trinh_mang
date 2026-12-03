@@ -1,5 +1,6 @@
 #include "repository/account.h"
 
+#include <limits.h>
 #include <string.h>
 
 DbStatus account_insert(sqlite3 *db, AccountProfile *profile,
@@ -58,6 +59,34 @@ DbStatus account_find(sqlite3 *db, int64_t user_id, AccountProfile *profile, boo
             } else {
                 rc = SQLITE_ERROR;
             }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}
+
+DbStatus account_find_verifier(sqlite3 *db, const char *username, AccountVerifier *verifier) {
+    static const char sql[] =
+        "SELECT id,password_salt,password_hash,kdf_algo,kdf_iterations FROM users WHERE username=?1;";
+    sqlite3_stmt *stmt = NULL;
+    *verifier = (AccountVerifier){.iterations = ACCOUNT_KDF_ITERATIONS};
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK && (rc = sqlite3_bind_text(stmt, 1, username, -1, SQLITE_STATIC)) == SQLITE_OK &&
+        (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const void *salt = sqlite3_column_blob(stmt, 1);
+        const void *hash = sqlite3_column_blob(stmt, 2);
+        const unsigned char *algo = sqlite3_column_text(stmt, 3);
+        const int64_t iterations = sqlite3_column_int64(stmt, 4);
+        if (salt == NULL || sqlite3_column_bytes(stmt, 1) != ACCOUNT_SALT_SIZE ||
+            hash == NULL || sqlite3_column_bytes(stmt, 2) != ACCOUNT_HASH_SIZE ||
+            algo == NULL || strcmp((const char *)algo, "PBKDF2-HMAC-SHA256") != 0 ||
+            iterations <= 0 || iterations > INT_MAX) {
+            rc = SQLITE_ERROR;
+        } else {
+            verifier->user_id = sqlite3_column_int64(stmt, 0);
+            verifier->iterations = (int)iterations;
+            memcpy(verifier->salt, salt, ACCOUNT_SALT_SIZE);
+            memcpy(verifier->hash, hash, ACCOUNT_HASH_SIZE);
         }
     }
     sqlite3_finalize(stmt);

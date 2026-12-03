@@ -1,5 +1,6 @@
 #include "server/account_dispatch.h"
 #include "service/account.h"
+#include "repository/session.h"
 #include "transport/frame_io.h"
 #include "transport/tcp.h"
 
@@ -70,7 +71,8 @@ static bool held_auth_job(const WorkerMessage *job, WorkerMessage *result, void 
         pthread_cond_wait(&gate->ready, &gate->mutex);
     }
     pthread_mutex_unlock(&gate->mutex);
-    return handle_account_job(job, result, gate->db);
+    AccountWorkerContext worker = {.db = gate->db};
+    return handle_account_job(job, result, &worker);
 }
 
 static const char *field(struct json_object *object, const char *name) {
@@ -120,6 +122,13 @@ static int64_t assert_profile(struct json_object *reply, const char *name) {
     return id;
 }
 
+static int64_t fixture_session(sqlite3 *db, int64_t user_id, unsigned char seed) {
+    SessionRecord session = {.user_id = user_id, .expires_at = "2099-01-01T00:00:00Z"};
+    const unsigned char digest[SESSION_SECRET_SIZE] = {seed};
+    assert(session_insert(db, &session, digest, "2024-01-01T00:00:00Z") == DB_OK);
+    return session.id;
+}
+
 static void test_dispatch_and_jobs(sqlite3 *auth_db, sqlite3 *business_db) {
     const int listener = open_listener("127.0.0.1", 0);
     assert(listener >= 0);
@@ -129,7 +138,8 @@ static void test_dispatch_and_jobs(sqlite3 *auth_db, sqlite3 *business_db) {
                      .ready = PTHREAD_COND_INITIALIZER};
     Worker auth, business;
     assert(worker_init(&auth, 1, held_auth_job, &gate) == 0);
-    assert(worker_init(&business, 2, handle_account_job, business_db) == 0);
+    AccountWorkerContext business_context = {.db = business_db};
+    assert(worker_init(&business, 2, handle_account_job, &business_context) == 0);
     server.auth_worker = &auth;
     server.business_worker = &business;
     server.dispatch_request = handle_server_request;
@@ -163,7 +173,7 @@ static void test_dispatch_and_jobs(sqlite3 *auth_db, sqlite3 *business_db) {
     pthread_cond_signal(&gate.ready);
     pthread_mutex_unlock(&gate.mutex);
     const int64_t alice_id = assert_profile(read_reply(&server, peers[0], "reg-a", NULL), "alice");
-    assert(server.clients[0].user_id == 0 && server.clients[0].auth_deadline == 0);
+    assert(server.clients[0].user_id == 0 && server.clients[0].auth_deadline > monotonic_ms());
     send_request(peers[0], "anonymous", "ACCOUNT.ME", "{}");
     json_object_put(read_reply(&server, peers[0], "anonymous", "AUTH_REQUIRED"));
 
@@ -172,6 +182,8 @@ static void test_dispatch_and_jobs(sqlite3 *auth_db, sqlite3 *business_db) {
     assert(alice_id != bob_id);
     server.clients[0].user_id = alice_id;
     server.clients[1].user_id = bob_id;
+    server.clients[0].session_id = fixture_session(auth_db, alice_id, 1);
+    server.clients[1].session_id = fixture_session(auth_db, bob_id, 2);
     send_request(peers[0], "me-a", "ACCOUNT.ME", "{}");
     send_request(peers[1], "me-b", "ACCOUNT.ME", "{}");
     assert(assert_profile(read_reply(&server, peers[0], "me-a", NULL), "alice") == alice_id);
@@ -181,9 +193,9 @@ static void test_dispatch_and_jobs(sqlite3 *auth_db, sqlite3 *business_db) {
     json_object_put(read_reply(&server, peers[1], "reg-logged-in", "INVALID_STATE"));
     send_request(peers[1], "me-foreign", "ACCOUNT.ME", "{\"user_id\":1}");
     json_object_put(read_reply(&server, peers[1], "me-foreign", "VALIDATION_ERROR"));
-    server.clients[1].user_id = 999;
+    server.clients[1].session_id = 999;
     send_request(peers[1], "me-missing", "ACCOUNT.ME", "{}");
-    json_object_put(read_reply(&server, peers[1], "me-missing", "NOT_FOUND"));
+    json_object_put(read_reply(&server, peers[1], "me-missing", "SESSION_REVOKED"));
 
     poll_server_destroy(&server);
     assert(close(peers[0]) == 0 && close(peers[1]) == 0);

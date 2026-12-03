@@ -4,6 +4,7 @@
 #include "repository/account.h"
 
 #include <stddef.h>
+#include <time.h>
 
 typedef enum {
     ACCOUNT_OK,
@@ -14,14 +15,24 @@ typedef enum {
     ACCOUNT_NOT_FOUND,
     ACCOUNT_DB_BUSY,
     ACCOUNT_INTERNAL_ERROR,
+    ACCOUNT_INVALID_CREDENTIALS,
+    ACCOUNT_SESSION_EXPIRED,
+    ACCOUNT_SESSION_REVOKED,
+    ACCOUNT_RATE_LIMITED,
 } AccountStatus;
 
 const char *account_status_code(AccountStatus status);
+bool account_format_utc(time_t now, char timestamp[ACCOUNT_UTC_SIZE]);
+bool account_valid_credentials(const char *username, size_t username_size, size_t password_size);
+bool account_derive_hash(const char *password, size_t size, const unsigned char salt[ACCOUNT_SALT_SIZE],
+                         int iterations, unsigned char hash[ACCOUNT_HASH_SIZE]);
 bool account_hash_password(const char *password, size_t size,
                            const unsigned char salt[ACCOUNT_SALT_SIZE],
                            unsigned char hash[ACCOUNT_HASH_SIZE]);
 
 AccountStatus account_reject(sqlite3 *db, const AccountRequest *request, AccountStatus status);
+AccountStatus account_storage_error(DbStatus status);
+AccountStatus account_audit_success(sqlite3 *db, const AccountRequest *request, const char *utc);
 AccountStatus account_register(sqlite3 *db, const AccountRequest *request,
                                const char *username, size_t username_size,
                                const char *password, size_t password_size,

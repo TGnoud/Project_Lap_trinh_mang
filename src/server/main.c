@@ -34,11 +34,14 @@ int main(int argc, char *argv[]) {
     const int port = local_port(listener);
     Worker business_worker = {0};
     Worker auth_worker = {0};
+    AuthRate rate = {0};
+    AccountWorkerContext business = {.db = business_db};
+    AccountWorkerContext auth = {.db = auth_db, .rate = &rate};
     if (port == -1 ||
         worker_init(&business_worker, WORKER_BUSINESS_QUEUE_SIZE,
-                    handle_account_job, business_db) == -1 ||
+                    handle_account_job, &business) == -1 ||
         worker_init(&auth_worker, WORKER_AUTH_QUEUE_SIZE,
-                    handle_account_job, auth_db) == -1) {
+                    handle_account_job, &auth) == -1) {
         worker_destroy(&auth_worker);
         worker_destroy(&business_worker);
         close(listener);

@@ -9,6 +9,9 @@ typedef enum {
     COMMAND_LOCAL,
     COMMAND_REGISTER,
     COMMAND_ME,
+    COMMAND_LOGIN,
+    COMMAND_RESUME,
+    COMMAND_LOGOUT,
 } RequestCommand;
 
 typedef struct {

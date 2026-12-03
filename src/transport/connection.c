@@ -16,7 +16,8 @@ struct EchoFrame {
 
 short connection_events(const Connection *client) {
     short events = 0;
-    if (!client->read_eof && !client->request_active && client->tx_bytes < TX_PAUSE_BYTES) {
+    if (!client->read_eof && !client->close_after_tx && !client->request_active &&
+        client->tx_bytes < TX_PAUSE_BYTES) {
         events |= POLLIN;
     }
     if (client->tx_first != NULL) {
@@ -30,7 +31,7 @@ int64_t connection_deadline(const Connection *client) {
     if (client->tx_deadline != 0 && (nearest == 0 || client->tx_deadline < nearest)) {
         nearest = client->tx_deadline;
     }
-    if (client->user_id == 0 && client->auth_deadline != 0 &&
+    if ((client->user_id == 0 || client->auth_job_active) && client->auth_deadline != 0 &&
         (nearest == 0 || client->auth_deadline < nearest)) {
         nearest = client->auth_deadline;
     }
@@ -46,7 +47,8 @@ bool connection_expired(const Connection *client, int64_t now) {
         fprintf(stderr, "TX stalled on fd %d\n", client->fd);
         return true;
     }
-    if (client->user_id == 0 && client->auth_deadline != 0 && now >= client->auth_deadline) {
+    if ((client->user_id == 0 || client->auth_job_active) &&
+        client->auth_deadline != 0 && now >= client->auth_deadline) {
         fprintf(stderr, "Auth timeout on fd %d\n", client->fd);
         return true;
     }
@@ -208,7 +210,7 @@ static bool write_frames(Connection *client, int64_t now, bool hung_up) {
 
 bool connection_service_with_dispatch(Connection *client, short events, int64_t now,
                                       ConnectionDispatchFn dispatch, void *context) {
-    if (events & (POLLERR | POLLNVAL)) {
+    if ((events & (POLLERR | POLLNVAL)) || (client->request_active && (events & POLLHUP))) {
         return false;
     }
     if ((events & (POLLIN | POLLHUP)) && (connection_events(client) & POLLIN) &&
@@ -218,7 +220,8 @@ bool connection_service_with_dispatch(Connection *client, short events, int64_t 
     if ((events & (POLLOUT | POLLHUP)) && !write_frames(client, now, events & POLLHUP)) {
         return false;
     }
-    return !client->read_eof || client->tx_first != NULL || client->request_active;
+    return client->tx_first != NULL || (!client->close_after_tx &&
+                                        (!client->read_eof || client->request_active));
 }
 
 bool connection_service(Connection *client, short events, int64_t now) {

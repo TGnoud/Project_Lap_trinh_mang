@@ -17,15 +17,22 @@ const char *account_status_code(AccountStatus status) {
         [ACCOUNT_NOT_FOUND] = "NOT_FOUND",
         [ACCOUNT_DB_BUSY] = "DB_BUSY",
         [ACCOUNT_INTERNAL_ERROR] = "INTERNAL_ERROR",
+        [ACCOUNT_INVALID_CREDENTIALS] = "INVALID_CREDENTIALS",
+        [ACCOUNT_SESSION_EXPIRED] = "SESSION_EXPIRED",
+        [ACCOUNT_SESSION_REVOKED] = "SESSION_REVOKED",
+        [ACCOUNT_RATE_LIMITED] = "RATE_LIMITED",
     };
     return codes[status];
 }
 
-static bool utc_now(char timestamp[ACCOUNT_UTC_SIZE]) {
-    const time_t now = time(NULL);
+bool account_format_utc(time_t now, char timestamp[ACCOUNT_UTC_SIZE]) {
     struct tm utc;
     return now != (time_t)-1 && gmtime_r(&now, &utc) != NULL &&
            strftime(timestamp, ACCOUNT_UTC_SIZE, "%Y-%m-%dT%H:%M:%SZ", &utc) == ACCOUNT_UTC_SIZE - 1;
+}
+
+static bool utc_now(char timestamp[ACCOUNT_UTC_SIZE]) {
+    return account_format_utc(time(NULL), timestamp);
 }
 
 static bool valid_username(const char *username, size_t size) {
@@ -41,21 +48,35 @@ static bool valid_username(const char *username, size_t size) {
     return true;
 }
 
-bool account_hash_password(const char *password, size_t size,
-                           const unsigned char salt[ACCOUNT_SALT_SIZE],
-                           unsigned char hash[ACCOUNT_HASH_SIZE]) {
+bool account_valid_credentials(const char *username, size_t username_size, size_t password_size) {
+    return valid_username(username, username_size) && password_size >= 8 && password_size <= 128;
+}
+
+bool account_derive_hash(const char *password, size_t size, const unsigned char salt[ACCOUNT_SALT_SIZE],
+                         int iterations, unsigned char hash[ACCOUNT_HASH_SIZE]) {
     return size >= 8 && size <= 128 &&
-           PKCS5_PBKDF2_HMAC(password, (int)size, salt, ACCOUNT_SALT_SIZE, ACCOUNT_KDF_ITERATIONS,
+           PKCS5_PBKDF2_HMAC(password, (int)size, salt, ACCOUNT_SALT_SIZE, iterations,
                              EVP_sha256(), ACCOUNT_HASH_SIZE, hash) == 1;
 }
 
-static AccountStatus storage_status(DbStatus status) {
+bool account_hash_password(const char *password, size_t size,
+                           const unsigned char salt[ACCOUNT_SALT_SIZE],
+                           unsigned char hash[ACCOUNT_HASH_SIZE]) {
+    return account_derive_hash(password, size, salt, ACCOUNT_KDF_ITERATIONS, hash);
+}
+
+AccountStatus account_storage_error(DbStatus status) {
     return status == DB_BUSY ? ACCOUNT_DB_BUSY : ACCOUNT_INTERNAL_ERROR;
 }
 
 static AccountStatus audit_failure(DbStatus status) {
     fputs("Account audit write failed\n", stderr);
-    return storage_status(status);
+    return account_storage_error(status);
+}
+
+AccountStatus account_audit_success(sqlite3 *db, const AccountRequest *request, const char *utc) {
+    const DbStatus status = account_insert_audit(db, request, utc, account_status_code(ACCOUNT_OK));
+    return status == DB_OK ? ACCOUNT_OK : audit_failure(status);
 }
 
 AccountStatus account_reject(sqlite3 *db, const AccountRequest *request, AccountStatus status) {
@@ -76,25 +97,25 @@ static AccountStatus store_registration(sqlite3 *db, const AccountRequest *reque
                                         const unsigned char *hash) {
     DbStatus status = db_begin_immediate(db);
     if (status != DB_OK) {
-        return account_reject(db, request, storage_status(status));
+        return account_reject(db, request, account_storage_error(status));
     }
     status = account_insert(db, profile, salt, hash);
     if (status != DB_OK) {
         db_rollback(db);
         return account_reject(db, request, status == DB_CONSTRAINT ? ACCOUNT_USER_EXISTS
-                                                                    : storage_status(status));
+                                                                    : account_storage_error(status));
     }
     AccountRequest created = *request;
     created.user_id = profile->user_id;
-    status = account_insert_audit(db, &created, profile->created_at, account_status_code(ACCOUNT_OK));
-    if (status != DB_OK) {
+    const AccountStatus audit = account_audit_success(db, &created, profile->created_at);
+    if (audit != ACCOUNT_OK) {
         db_rollback(db);
-        return audit_failure(status);
+        return audit;
     }
     status = db_commit(db);
     if (status != DB_OK) {
         db_rollback(db);
-        return account_reject(db, request, storage_status(status));
+        return account_reject(db, request, account_storage_error(status));
     }
     return ACCOUNT_OK;
 }
@@ -105,7 +126,7 @@ AccountStatus account_register(sqlite3 *db, const AccountRequest *request,
     if (request->user_id > 0) {
         return account_reject(db, request, ACCOUNT_INVALID_STATE);
     }
-    if (!valid_username(username, username_size) || password_size < 8 || password_size > 128) {
+    if (!account_valid_credentials(username, username_size, password_size)) {
         return account_reject(db, request, ACCOUNT_INVALID_PAYLOAD);
     }
     *profile = (AccountProfile){0};
@@ -132,12 +153,12 @@ AccountStatus account_me(sqlite3 *db, const AccountRequest *request, AccountProf
     if (status != DB_OK || !found) {
         AccountRequest unknown = *request;
         unknown.user_id = 0;
-        return account_reject(db, &unknown, status == DB_OK ? ACCOUNT_NOT_FOUND : storage_status(status));
+        return account_reject(db, &unknown,
+                              status == DB_OK ? ACCOUNT_NOT_FOUND : account_storage_error(status));
     }
     char utc[ACCOUNT_UTC_SIZE];
     if (!utc_now(utc)) {
         return account_reject(db, request, ACCOUNT_INTERNAL_ERROR);
     }
-    const DbStatus audit = account_insert_audit(db, request, utc, account_status_code(ACCOUNT_OK));
-    return audit == DB_OK ? ACCOUNT_OK : audit_failure(audit);
+    return account_audit_success(db, request, utc);
 }

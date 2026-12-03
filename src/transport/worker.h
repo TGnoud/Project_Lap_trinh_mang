@@ -13,8 +13,21 @@ enum {
 };
 
 typedef struct {
-    uint64_t connection_id;
     int64_t user_id;
+    int64_t session_id;
+    uint32_t peer_ipv4;
+} WorkerIdentity;
+
+typedef enum {
+    WORKER_REPLY,
+    WORKER_ATTACH_SESSION,
+    WORKER_REVOKE_SESSION,
+} WorkerEffect;
+
+typedef struct {
+    uint64_t connection_id;
+    WorkerIdentity identity;
+    WorkerEffect effect;
     char *body;
     size_t body_size;
 } WorkerMessage;
@@ -48,7 +61,7 @@ int worker_init(Worker *worker, size_t capacity, WorkerHandler handler, void *co
 void worker_stop(Worker *worker);
 void worker_destroy(Worker *worker);
 
-bool worker_submit(Worker *worker, uint64_t connection_id, int64_t user_id,
+bool worker_submit(Worker *worker, uint64_t connection_id, WorkerIdentity identity,
                    const char *body, size_t body_size);
 int worker_notify_fd(const Worker *worker);
 void worker_drain_notify(Worker *worker);
