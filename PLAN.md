@@ -179,7 +179,7 @@ Các ID trong bảng là mục tiêu nghiệm thu. [PROGRESS.md](PROGRESS.md) gh
 
 Dùng chương trình unit test viết bằng C với `assert()` và đăng ký vào CTest. Giữ assertion hoạt động cả ở bản Release. Các ca contract và E2E có thể dùng chung bộ chạy Python với integration TCP. Test Python nhận binary từ đúng CMake build đang chạy. Đo line coverage của toàn bộ mã trong `src/`, gồm cả main, worker và CLI. Script kiểm báo cáo yêu cầu mọi tệp triển khai đều có số liệu và tỷ lệ dòng thực thi **lớn hơn 90%**. Branch coverage dùng để tham khảo. Dùng build sạch mỗi lượt và dừng subprocess sạch để flush counter.
 
-Chạy trên Linux/WSL với GCC, CMake, Python 3, gcovr, `libjson-c-dev` và `libsqlite3-dev`. CTest label `w1`–`w4` ghi tuần bắt đầu có test. Đặt `RUN_ID` mới cho mỗi lần đo.
+Chạy trên Linux/WSL với GCC, CMake, Python 3, gcovr, `libjson-c-dev`, `libsqlite3-dev` và `libssl-dev`. CTest label `w1`–`w4` ghi tuần bắt đầu có test. Đặt `RUN_ID` mới cho mỗi lần đo.
 
 ```bash
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON

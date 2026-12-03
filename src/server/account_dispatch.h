@@ -1,0 +1,10 @@
+#ifndef PLACES_ACCOUNT_DISPATCH_H
+#define PLACES_ACCOUNT_DISPATCH_H
+
+#include "transport/poll_server.h"
+
+bool handle_server_request(Connection *client, const char *body, size_t body_size,
+                            int64_t now, void *context);
+bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *context);
+
+#endif

@@ -26,8 +26,16 @@ static const char *get_string(struct json_object *object, const char *key) {
     return json_object_get_string(value);
 }
 
+static struct json_object *local_response(const char *body, size_t size) {
+    DispatchRequest request = dispatch_request(body, size);
+    assert(request.command == COMMAND_LOCAL);
+    struct json_object *response = json_object_get(request.response);
+    dispatch_release(&request);
+    return response;
+}
+
 static struct json_object *check_envelope(const char *request, const char *id, bool success) {
-    struct json_object *response = dispatch_request(request, strlen(request));
+    struct json_object *response = local_response(request, strlen(request));
     assert(response != NULL);
     struct json_object *version = json_object_object_get(response, "v");
     assert(json_object_is_type(version, json_type_int) && json_object_get_int(version) == 1);
@@ -87,9 +95,9 @@ int main(void) {
 
     const char *no_response[] = {"{}", "{\"request_id\":5}", "{\"request_id\":\"\"}", "{\"v\":"};
     for (size_t i = 0; i < sizeof(no_response) / sizeof(no_response[0]); ++i) {
-        assert(dispatch_request(no_response[i], strlen(no_response[i])) == NULL);
+        assert(local_response(no_response[i], strlen(no_response[i])) == NULL);
     }
-    assert(dispatch_request("", 0) == NULL);
-    assert(dispatch_request("", FRAME_MAX_SIZE + 1) == NULL);
+    assert(local_response("", 0) == NULL);
+    assert(local_response("", FRAME_MAX_SIZE + 1) == NULL);
     return 0;
 }

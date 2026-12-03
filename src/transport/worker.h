@@ -14,11 +14,12 @@ enum {
 
 typedef struct {
     uint64_t connection_id;
+    int64_t user_id;
     char *body;
     size_t body_size;
 } WorkerMessage;
 
-/* Worker copies response into result->body (malloc) and returns true if a response is ready. */
+/* A true result transfers a malloc response, or a NULL body to close the connection. */
 typedef bool (*WorkerHandler)(const WorkerMessage *job, WorkerMessage *result, void *context);
 
 typedef struct {
@@ -47,7 +48,8 @@ int worker_init(Worker *worker, size_t capacity, WorkerHandler handler, void *co
 void worker_stop(Worker *worker);
 void worker_destroy(Worker *worker);
 
-bool worker_submit(Worker *worker, uint64_t connection_id, const char *body, size_t body_size);
+bool worker_submit(Worker *worker, uint64_t connection_id, int64_t user_id,
+                   const char *body, size_t body_size);
 int worker_notify_fd(const Worker *worker);
 void worker_drain_notify(Worker *worker);
 bool worker_take_result(Worker *worker, WorkerMessage *result);

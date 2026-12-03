@@ -20,6 +20,7 @@ typedef struct EchoFrame EchoFrame;
 typedef struct {
     int fd;
     uint64_t connection_id;
+    int64_t user_id; /* Positive only when the server has attached a session. */
     FrameReader rx;
     EchoFrame *tx_first;
     EchoFrame *tx_last;
@@ -31,7 +32,6 @@ typedef struct {
     bool read_eof;
     bool request_active;
     bool auth_job_active;
-    bool authenticated;
 } Connection;
 
 typedef bool (*ConnectionDispatchFn)(Connection *client, const char *body,

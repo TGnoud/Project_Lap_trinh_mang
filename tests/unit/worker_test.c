@@ -145,11 +145,11 @@ static void test_worker_validation_and_drop(void) {
 
     WorkerMessage result;
     assert(!worker_take_result(&worker, &result));
-    assert(worker_submit(&worker, 1, "{\"drop\":1}", 10));
+    assert(worker_submit(&worker, 1, 0, "{\"drop\":1}", 10));
 
     // Đợi drop xong để slot duy nhất giải phóng rồi nộp frame bình thường.
     for (int attempt = 0; attempt < 200; ++attempt) {
-        if (worker_submit(&worker, 2, "{\"ok\":1}", 8)) {
+        if (worker_submit(&worker, 2, 0, "{\"ok\":1}", 8)) {
             break;
         }
         assert(attempt < 199);
@@ -322,13 +322,13 @@ static void test_shutdown_finishes_active_and_cancels_queued(void) {
 
     Worker worker = {0};
     assert(worker_init(&worker, 4, gated_echo_handler, &gate) == 0);
-    assert(worker_submit(&worker, 1, "{\"j\":1}", 7));
+    assert(worker_submit(&worker, 1, 0, "{\"j\":1}", 7));
     gate_wait_started(&gate, 1);
-    assert(worker_submit(&worker, 2, "{\"j\":2}", 7));
-    assert(worker_submit(&worker, 3, "{\"j\":3}", 7));
+    assert(worker_submit(&worker, 2, 0, "{\"j\":2}", 7));
+    assert(worker_submit(&worker, 3, 0, "{\"j\":3}", 7));
 
     worker_stop(&worker);
-    assert(!worker_submit(&worker, 4, "{\"j\":4}", 7));
+    assert(!worker_submit(&worker, 4, 0, "{\"j\":4}", 7));
     gate_release(&gate);
     worker_destroy(&worker);
 

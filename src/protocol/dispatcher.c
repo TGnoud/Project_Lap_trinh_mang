@@ -42,8 +42,11 @@ static struct json_object *make_response(struct json_object *id, bool ok,
     return response;
 }
 
-static struct json_object *error_response(struct json_object *id, const char *code,
-                                          const char *message) {
+struct json_object *dispatch_success(struct json_object *id, struct json_object *data) {
+    return make_response(id, true, data);
+}
+
+struct json_object *dispatch_error(struct json_object *id, const char *code, const char *message) {
     struct json_object *error = json_object_new_object();
     if (error == NULL || !add_field(error, "code", json_object_new_string(code)) ||
         !add_field(error, "message", json_object_new_string(message))) {
@@ -55,24 +58,24 @@ static struct json_object *error_response(struct json_object *id, const char *co
 
 static struct json_object *ping(struct json_object *id, struct json_object *payload) {
     if (json_object_object_length(payload) != 0) {
-        return error_response(id, "VALIDATION_ERROR", "PING requires an empty payload");
+        return dispatch_error(id, "VALIDATION_ERROR", "PING requires an empty payload");
     }
     const time_t now = time(NULL);
     struct tm utc;
     char server_time[21];
     if (now == (time_t)-1 || gmtime_r(&now, &utc) == NULL ||
         strftime(server_time, sizeof(server_time), "%Y-%m-%dT%H:%M:%SZ", &utc) != 20) {
-        return error_response(id, "INTERNAL_ERROR", "Server time is unavailable");
+        return dispatch_error(id, "INTERNAL_ERROR", "Server time is unavailable");
     }
     struct json_object *data = json_object_new_object();
     if (data == NULL || !add_field(data, "server_time", json_object_new_string(server_time))) {
         json_object_put(data);
         return NULL;
     }
-    return make_response(id, true, data);
+    return dispatch_success(id, data);
 }
 
-static struct json_object *dispatch_object(struct json_object *request) {
+static struct json_object *dispatch_object(struct json_object *request, DispatchRequest *dispatch) {
     struct json_object *id = json_object_object_get(request, "request_id");
     if (!json_object_is_type(id, json_type_string) || json_object_get_string_len(id) == 0) {
         return NULL;
@@ -84,32 +87,41 @@ static struct json_object *dispatch_object(struct json_object *request) {
     if (!json_object_is_type(version, json_type_int) || !string_is(type, "request") ||
         !json_object_is_type(command, json_type_string) || json_object_get_string_len(command) == 0 ||
         !json_object_is_type(payload, json_type_object)) {
-        return error_response(id, "INVALID_REQUEST", "Invalid request envelope");
+        return dispatch_error(id, "INVALID_REQUEST", "Invalid request envelope");
     }
     if (json_object_get_int64(version) != 1) {
-        return error_response(id, "UNSUPPORTED_VERSION", "Protocol version must be 1");
+        return dispatch_error(id, "UNSUPPORTED_VERSION", "Protocol version must be 1");
     }
 
     // Bảng tên lệnh và con trỏ hàm theo bài 1-Chap1/lab05_function_pointer.c.
     static const struct {
         const char *name;
+        RequestCommand command;
         struct json_object *(*handle)(struct json_object *, struct json_object *);
-    } commands[] = {{"PING", ping}};
+    } commands[] = {
+        {"PING", COMMAND_LOCAL, ping},
+        {"AUTH.REGISTER", COMMAND_REGISTER, NULL},
+        {"ACCOUNT.ME", COMMAND_ME, NULL},
+    };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {
-            return commands[i].handle(id, payload);
+            dispatch->id = id;
+            dispatch->payload = payload;
+            dispatch->command = commands[i].command;
+            return commands[i].handle != NULL ? commands[i].handle(id, payload) : NULL;
         }
     }
-    return error_response(id, "UNKNOWN_COMMAND", "Unknown command");
+    return dispatch_error(id, "UNKNOWN_COMMAND", "Unknown command");
 }
 
-struct json_object *dispatch_request(const char *body, size_t body_size) {
+DispatchRequest dispatch_request(const char *body, size_t body_size) {
+    DispatchRequest dispatch = {0};
     if (body_size == 0 || body_size > FRAME_MAX_SIZE) {
-        return NULL;
+        return dispatch;
     }
     struct json_tokener *tokener = json_tokener_new();
     if (tokener == NULL) {
-        return NULL;
+        return dispatch;
     }
     // FrameReader đã kiểm cú pháp và UTF-8. Đọc lại byte gốc để giữ nguyên ID.
     struct json_object *request = json_tokener_parse_ex(tokener, body, (int)body_size);
@@ -117,7 +129,14 @@ struct json_object *dispatch_request(const char *body, size_t body_size) {
                        json_tokener_get_parse_end(tokener) == body_size &&
                        json_object_is_type(request, json_type_object);
     json_tokener_free(tokener);
-    struct json_object *response = valid ? dispatch_object(request) : NULL;
-    json_object_put(request);
-    return response;
+    dispatch.root = request;
+    if (valid) {
+        dispatch.response = dispatch_object(request, &dispatch);
+    }
+    return dispatch;
+}
+
+void dispatch_release(DispatchRequest *request) {
+    json_object_put(request->response);
+    json_object_put(request->root);
 }

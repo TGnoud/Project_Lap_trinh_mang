@@ -89,19 +89,27 @@ static int poll_timeout(const PollServer *server, int64_t now, int max_wait_ms) 
     return wait > 0 ? (int)wait : 0;
 }
 
+bool poll_submit_request(PollServer *server, Connection *client, PollRoute route,
+                         const char *body, size_t body_size, int64_t now) {
+    Worker *target = route == POLL_ROUTE_AUTH ? server->auth_worker : server->business_worker;
+    if (target != NULL && worker_submit(target, client->connection_id, client->user_id, body, body_size)) {
+        client->request_active = true;
+        if (route == POLL_ROUTE_AUTH) {
+            client->auth_job_active = true;
+            client->auth_deadline = now + WORKER_AUTH_BUDGET_MS;
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool dispatch_to_worker(Connection *client, const char *body, size_t body_size,
                                int64_t now, void *context) {
     PollServer *server = context;
     const PollRoute route = server->route_request != NULL
                                 ? server->route_request(body, body_size)
                                 : POLL_ROUTE_BUSINESS;
-    Worker *target = route == POLL_ROUTE_AUTH ? server->auth_worker : server->business_worker;
-    if (target != NULL && worker_submit(target, client->connection_id, body, body_size)) {
-        client->request_active = true;
-        if (route == POLL_ROUTE_AUTH) {
-            client->auth_job_active = true;
-            client->auth_deadline = now + WORKER_AUTH_BUDGET_MS;
-        }
+    if (poll_submit_request(server, client, route, body, body_size, now)) {
         return true;
     }
     return connection_queue_frame(client, SERVER_BUSY_RESPONSE,
@@ -118,8 +126,12 @@ static void drain_worker_results(PollServer *server, Worker *worker, int64_t now
                 continue;
             }
             client->request_active = false;
+            if (client->auth_job_active) {
+                client->auth_deadline = 0;
+            }
             client->auth_job_active = false;
-            if (!connection_queue_frame(client, result.body, result.body_size, now)) {
+            if (result.body == NULL ||
+                !connection_queue_frame(client, result.body, result.body_size, now)) {
                 connection_close(client);
             }
             break;

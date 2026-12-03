@@ -30,7 +30,7 @@ int64_t connection_deadline(const Connection *client) {
     if (client->tx_deadline != 0 && (nearest == 0 || client->tx_deadline < nearest)) {
         nearest = client->tx_deadline;
     }
-    if (!client->authenticated && client->auth_deadline != 0 &&
+    if (client->user_id == 0 && client->auth_deadline != 0 &&
         (nearest == 0 || client->auth_deadline < nearest)) {
         nearest = client->auth_deadline;
     }
@@ -46,7 +46,7 @@ bool connection_expired(const Connection *client, int64_t now) {
         fprintf(stderr, "TX stalled on fd %d\n", client->fd);
         return true;
     }
-    if (!client->authenticated && client->auth_deadline != 0 && now >= client->auth_deadline) {
+    if (client->user_id == 0 && client->auth_deadline != 0 && now >= client->auth_deadline) {
         fprintf(stderr, "Auth timeout on fd %d\n", client->fd);
         return true;
     }

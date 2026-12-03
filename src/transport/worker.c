@@ -141,7 +141,8 @@ void worker_destroy(Worker *worker) {
     worker->started = false;
 }
 
-bool worker_submit(Worker *worker, uint64_t connection_id, const char *body, size_t body_size) {
+bool worker_submit(Worker *worker, uint64_t connection_id, int64_t user_id,
+                   const char *body, size_t body_size) {
     char *copy = malloc(body_size + 1);
     if (copy == NULL) {
         return false;
@@ -157,6 +158,7 @@ bool worker_submit(Worker *worker, uint64_t connection_id, const char *body, siz
     }
     ring_push(&worker->jobs, (WorkerMessage){
         .connection_id = connection_id,
+        .user_id = user_id,
         .body = copy,
         .body_size = body_size,
     });

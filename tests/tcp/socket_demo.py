@@ -54,7 +54,7 @@ def assert_ping(sock, request_id):
 
 
 @contextmanager
-def running_server(server_path, error=None, *, db_path=None):
+def running_server(server_path, error=None, *, db_path=None, forbidden_output=()):
     with tempfile.TemporaryDirectory(prefix="places_demo_") as temp_dir:
         if db_path is None:
             db_path = os.path.join(temp_dir, "places.db")
@@ -75,8 +75,9 @@ def running_server(server_path, error=None, *, db_path=None):
 
                 yield port, server
                 server.terminate()
-                _, errors = server.communicate(timeout=5)
+                output, errors = server.communicate(timeout=5)
                 assert server.returncode == 0, errors
+                assert all(secret not in line + output + errors for secret in forbidden_output)
                 if error is not None:
                     assert error in errors, errors
                 else:

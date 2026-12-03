@@ -5,8 +5,27 @@
 
 struct json_object;
 
-/* Accepts a body validated by FrameReader. Caller owns the response.
- * NULL means there is no response that can be sent for this request. */
-struct json_object *dispatch_request(const char *body, size_t body_size);
+typedef enum {
+    COMMAND_LOCAL,
+    COMMAND_REGISTER,
+    COMMAND_ME,
+} RequestCommand;
+
+typedef struct {
+    RequestCommand command;
+    struct json_object *root;
+    struct json_object *id;
+    struct json_object *payload;
+    struct json_object *response;
+} DispatchRequest;
+
+/* Accepts a body validated by FrameReader. id and payload are borrowed from root.
+ * A local command with a NULL response asks the reactor to close. */
+DispatchRequest dispatch_request(const char *body, size_t body_size);
+void dispatch_release(DispatchRequest *request);
+
+/* The success response takes ownership of data even on failure. */
+struct json_object *dispatch_success(struct json_object *id, struct json_object *data);
+struct json_object *dispatch_error(struct json_object *id, const char *code, const char *message);
 
 #endif

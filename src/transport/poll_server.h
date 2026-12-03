@@ -36,6 +36,8 @@ int poll_server_init(PollServer *server, int listener);
 void poll_server_stop(PollServer *server);
 void poll_server_destroy(PollServer *server);
 int poll_server_step(PollServer *server, int64_t now, int max_wait_ms);
+bool poll_submit_request(PollServer *server, Connection *client, PollRoute route,
+                         const char *body, size_t body_size, int64_t now);
 
 // Caller owns listener. The loop closes every accepted socket before returning.
 int run_poll_server(int listener, const char *host, int port);

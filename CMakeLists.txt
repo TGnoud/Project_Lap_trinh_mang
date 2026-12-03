@@ -34,6 +34,7 @@ endif()
 find_package(Threads REQUIRED)
 find_package(json-c CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 add_library(place_frame STATIC src/protocol/frame.c)
 target_include_directories(place_frame PUBLIC src)
@@ -56,14 +57,17 @@ add_library(place_transport STATIC
 target_include_directories(place_transport PUBLIC src)
 target_link_libraries(place_transport PUBLIC place_build_options place_frame Threads::Threads)
 
-add_library(place_repository STATIC src/repository/db.c)
+add_library(place_repository STATIC src/repository/db.c src/repository/account.c)
 target_include_directories(place_repository PUBLIC src)
 target_compile_definitions(place_repository PUBLIC
     PLACES_MIGRATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/migrations")
 target_link_libraries(place_repository PUBLIC place_build_options SQLite::SQLite3)
 
+add_library(place_account STATIC src/service/account.c src/server/account_dispatch.c)
+target_link_libraries(place_account PUBLIC place_repository place_transport place_dispatcher OpenSSL::Crypto)
+
 add_executable(place_server src/server/main.c)
-target_link_libraries(place_server PRIVATE place_config place_transport place_repository place_dispatcher)
+target_link_libraries(place_server PRIVATE place_config place_account)
 
 add_executable(place_cli src/client/main.c)
 target_link_libraries(place_cli PRIVATE place_config place_transport json-c::json-c)
@@ -149,4 +153,14 @@ if(BUILD_TESTING)
     target_link_libraries(place_db_test PRIVATE place_repository)
     add_test(NAME db.unit COMMAND place_db_test)
     set_tests_properties(db.unit PROPERTIES LABELS "w1;unit" TIMEOUT 10)
+
+    add_executable(place_account_test tests/unit/account_test.c)
+    target_link_libraries(place_account_test PRIVATE place_account)
+    target_link_options(place_account_test PRIVATE -Wl,--wrap=RAND_bytes)
+    add_test(NAME account.unit COMMAND place_account_test)
+    set_tests_properties(account.unit PROPERTIES LABELS "w2;unit" TIMEOUT 15)
+
+    add_test(NAME account.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/account_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(account.tcp PROPERTIES LABELS w2 TIMEOUT 45)
 endif()
