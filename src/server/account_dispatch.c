@@ -13,7 +13,8 @@
 
 static bool place_command(RequestCommand command) {
     return command == COMMAND_PLACE_LIST || command == COMMAND_PLACE_GET ||
-           command == COMMAND_PLACE_CREATE;
+           command == COMMAND_PLACE_CREATE || command == COMMAND_PLACE_UPDATE ||
+           command == COMMAND_PLACE_DELETE;
 }
 
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
@@ -87,6 +88,8 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_PLACE_LIST] = "PLACE.LIST",
         [COMMAND_PLACE_GET] = "PLACE.GET",
         [COMMAND_PLACE_CREATE] = "PLACE.CREATE",
+        [COMMAND_PLACE_UPDATE] = "PLACE.UPDATE",
+        [COMMAND_PLACE_DELETE] = "PLACE.DELETE",
     };
     return names[command];
 }
@@ -274,10 +277,125 @@ static struct json_object *place_create_reply(sqlite3 *db, const DispatchRequest
     return dispatch_error(request->id, account_status_code(status), "Place request failed");
 }
 
+typedef struct {
+    struct json_object *request_id;
+    struct json_object *reply;
+    bool oversized;
+} PlaceUpdateEncodeContext;
+
+static bool encode_update_change(const PlaceRow *row, const char **payload_json,
+                                 int *payload_size, void *context) {
+    PlaceUpdateEncodeContext *ctx = context;
+    struct json_object *reply = place_get_response(ctx->request_id, row);
+    size_t reply_size = 0;
+    if (reply == NULL ||
+        json_object_to_json_string_length(reply, JSON_C_TO_STRING_PLAIN, &reply_size) == NULL) {
+        json_object_put(reply);
+        return false;
+    }
+    if (reply_size > FRAME_MAX_SIZE) {
+        json_object_put(reply);
+        ctx->oversized = true;
+        return false;
+    }
+    struct json_object *data = json_object_object_get(reply, "data");
+    struct json_object *place = json_object_object_get(data, "place");
+    size_t change_size = 0;
+    const char *change_json = json_object_to_json_string_length(
+        place, JSON_C_TO_STRING_PLAIN, &change_size);
+    if (change_json == NULL) {
+        json_object_put(reply);
+        return false;
+    }
+    ctx->reply = reply;
+    *payload_json = change_json;
+    *payload_size = (int)change_size;
+    return true;
+}
+
+static struct json_object *place_update_reply(sqlite3 *db, const DispatchRequest *request,
+                                              const WorkerMessage *job,
+                                              const AccountRequest *metadata) {
+    char id[PLACE_UUID_SIZE + 1];
+    int64_t expected_version = 0;
+    PlacePatch patch;
+    if (!place_update_request(request->payload, id, &expected_version, &patch)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Place request failed");
+    }
+    char utc[ACCOUNT_UTC_SIZE];
+    if (!account_format_utc(time(NULL), utc)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Place request failed");
+    }
+    PlaceUpdateEncodeContext ctx = {.request_id = request->id};
+    int64_t current_version = 0;
+    const AccountStatus status = place_update(
+        db, job->identity.session_id, metadata, id, expected_version, &patch, utc,
+        encode_update_change, &ctx, NULL, &current_version);
+    if (status == ACCOUNT_OK) {
+        return ctx.reply;
+    }
+    json_object_put(ctx.reply);
+    if (ctx.oversized) {
+        return NULL;
+    }
+    if (status == ACCOUNT_CONFLICT) {
+        return place_conflict_response(request->id, current_version);
+    }
+    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+}
+
+static struct json_object *place_delete_reply(sqlite3 *db, const DispatchRequest *request,
+                                              const WorkerMessage *job,
+                                              const AccountRequest *metadata) {
+    char id[PLACE_UUID_SIZE + 1];
+    int64_t expected_version = 0;
+    if (!place_delete_request(request->payload, id, &expected_version)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Place request failed");
+    }
+    char utc[ACCOUNT_UTC_SIZE];
+    if (!account_format_utc(time(NULL), utc)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Place request failed");
+    }
+    // Tính cận trên theo JSON compact của place_delete_response trước khi xóa.
+    static const char reply_without_id[] =
+        "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,\"data\":"
+        "{\"place_id\":\"00000000-0000-0000-0000-000000000000\","
+        "\"version\":9223372036854775807,\"deleted_at\":\"0000-00-00T00:00:00Z\"}}";
+    if (!response_fits(request->id, sizeof(reply_without_id) - 1)) {
+        return NULL;
+    }
+    int64_t new_version = 0;
+    int64_t current_version = 0;
+    const AccountStatus status = place_delete(
+        db, job->identity.session_id, metadata, id, expected_version, utc,
+        &new_version, &current_version);
+    if (status == ACCOUNT_OK) {
+        return place_delete_response(request->id, id, new_version, utc);
+    }
+    if (status == ACCOUNT_CONFLICT) {
+        return place_conflict_response(request->id, current_version);
+    }
+    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+}
+
 static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *request,
                                        const WorkerMessage *job, const AccountRequest *metadata) {
     if (request->command == COMMAND_PLACE_CREATE) {
         return place_create_reply(db, request, job, metadata);
+    }
+    if (request->command == COMMAND_PLACE_UPDATE) {
+        return place_update_reply(db, request, job, metadata);
+    }
+    if (request->command == COMMAND_PLACE_DELETE) {
+        return place_delete_reply(db, request, job, metadata);
     }
     const bool single = request->command == COMMAND_PLACE_GET;
     char id[PLACE_UUID_SIZE + 1];

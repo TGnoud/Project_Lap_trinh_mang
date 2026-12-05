@@ -66,6 +66,48 @@ static bool copy_string_field(struct json_object *value, int min_size, int max_s
     return true;
 }
 
+static bool version_value(struct json_object *value, int64_t *expected_version) {
+    if (!json_object_is_type(value, json_type_int)) {
+        return false;
+    }
+    const int64_t version = json_object_get_int64(value);
+    if (version < 1) {
+        return false;
+    }
+    *expected_version = version;
+    return true;
+}
+
+static bool parse_attribute_field(const char *key, struct json_object *value, PlacePatch *patch) {
+    if (strcmp(key, "name") == 0) {
+        if (!copy_string_field(value, 1, PLACE_NAME_MAX, false, patch->name, &patch->name_size)) {
+            return false;
+        }
+        patch->has_name = true;
+    } else if (strcmp(key, "address") == 0) {
+        if (!copy_string_field(value, 1, PLACE_ADDRESS_MAX, false,
+                               patch->address, &patch->address_size)) {
+            return false;
+        }
+        patch->has_address = true;
+    } else if (strcmp(key, "category") == 0) {
+        const char *category = string_value(value);
+        if (category == NULL || !place_valid_category(category)) {
+            return false;
+        }
+        memcpy(patch->category, category, strlen(category) + 1);
+        patch->has_category = true;
+    } else if (strcmp(key, "note") == 0) {
+        if (!copy_string_field(value, 0, PLACE_NOTE_MAX, true, patch->note, &patch->note_size)) {
+            return false;
+        }
+        patch->has_note = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 bool place_get_request(struct json_object *payload, char id[PLACE_UUID_SIZE + 1]) {
     return json_object_object_length(payload) == 1 &&
            uuid_value(json_object_object_get(payload, "place_id"), id);
@@ -73,45 +115,57 @@ bool place_get_request(struct json_object *payload, char id[PLACE_UUID_SIZE + 1]
 
 bool place_create_request(struct json_object *payload, PlaceRow *row) {
     *row = (PlaceRow){.version = 1, .source_type = "OWN"};
+    PlacePatch patch = {0};
     bool has_id = false;
-    bool has_name = false;
-    bool has_address = false;
-    bool has_category = false;
     json_object_object_foreach(payload, key, value) {
         if (strcmp(key, "place_id") == 0) {
             if (!uuid_value(value, row->id)) {
                 return false;
             }
             has_id = true;
-        } else if (strcmp(key, "name") == 0) {
-            if (!copy_string_field(value, 1, PLACE_NAME_MAX, false,
-                                   row->name, &row->name_size)) {
-                return false;
-            }
-            has_name = true;
-        } else if (strcmp(key, "address") == 0) {
-            if (!copy_string_field(value, 1, PLACE_ADDRESS_MAX, false,
-                                   row->address, &row->address_size)) {
-                return false;
-            }
-            has_address = true;
-        } else if (strcmp(key, "category") == 0) {
-            const char *category = string_value(value);
-            if (category == NULL || !place_valid_category(category)) {
-                return false;
-            }
-            memcpy(row->category, category, strlen(category) + 1);
-            has_category = true;
-        } else if (strcmp(key, "note") == 0) {
-            if (!copy_string_field(value, 0, PLACE_NOTE_MAX, true,
-                                   row->note, &row->note_size)) {
-                return false;
-            }
-        } else {
+        } else if (!parse_attribute_field(key, value, &patch)) {
             return false;
         }
     }
-    return has_id && has_name && has_address && has_category;
+    if (!has_id || !patch.has_name || !patch.has_address || !patch.has_category) {
+        return false;
+    }
+    memcpy(row->name, patch.name, (size_t)patch.name_size + 1);
+    row->name_size = patch.name_size;
+    memcpy(row->address, patch.address, (size_t)patch.address_size + 1);
+    row->address_size = patch.address_size;
+    memcpy(row->category, patch.category, sizeof(row->category));
+    if (patch.has_note) {
+        memcpy(row->note, patch.note, (size_t)patch.note_size + 1);
+        row->note_size = patch.note_size;
+    }
+    return true;
+}
+
+bool place_update_request(struct json_object *payload, char id[PLACE_UUID_SIZE + 1],
+                          int64_t *expected_version, PlacePatch *patch) {
+    struct json_object *patch_obj = json_object_object_get(payload, "patch");
+    if (json_object_object_length(payload) != 3 ||
+        !uuid_value(json_object_object_get(payload, "place_id"), id) ||
+        !version_value(json_object_object_get(payload, "expected_version"), expected_version) ||
+        !json_object_is_type(patch_obj, json_type_object) ||
+        json_object_object_length(patch_obj) == 0) {
+        return false;
+    }
+    *patch = (PlacePatch){0};
+    json_object_object_foreach(patch_obj, key, value) {
+        if (!parse_attribute_field(key, value, patch)) {
+            return false;
+        }
+    }
+    return patch->has_name || patch->has_address || patch->has_category || patch->has_note;
+}
+
+bool place_delete_request(struct json_object *payload, char id[PLACE_UUID_SIZE + 1],
+                          int64_t *expected_version) {
+    return json_object_object_length(payload) == 2 &&
+           uuid_value(json_object_object_get(payload, "place_id"), id) &&
+           version_value(json_object_object_get(payload, "expected_version"), expected_version);
 }
 
 static struct json_object *place_json(const PlaceRow *row) {
@@ -145,6 +199,32 @@ struct json_object *place_get_response(struct json_object *id, const PlaceRow *r
         return NULL;
     }
     return dispatch_success(id, data);
+}
+
+struct json_object *place_delete_response(struct json_object *id, const char *place_id,
+                                          int64_t version, const char *deleted_at) {
+    struct json_object *data = json_object_new_object();
+    if (data == NULL ||
+        !dispatch_add_field(data, "place_id", json_object_new_string(place_id)) ||
+        !dispatch_add_field(data, "version", json_object_new_int64(version)) ||
+        !dispatch_add_field(data, "deleted_at", json_object_new_string(deleted_at))) {
+        json_object_put(data);
+        return NULL;
+    }
+    return dispatch_success(id, data);
+}
+
+struct json_object *place_conflict_response(struct json_object *id, int64_t current_version) {
+    struct json_object *response = dispatch_error(id, "CONFLICT", "Place version conflict");
+    if (response == NULL) {
+        return NULL;
+    }
+    struct json_object *error = json_object_object_get(response, "error");
+    if (!dispatch_add_field(error, "current_version", json_object_new_int64(current_version))) {
+        json_object_put(response);
+        return NULL;
+    }
+    return response;
 }
 
 static AccountStatus fill_page(struct json_object *page, struct json_object *data,

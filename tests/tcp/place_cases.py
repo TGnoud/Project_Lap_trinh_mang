@@ -138,6 +138,18 @@ def create(sock, key, payload):
     return request(sock, key, "PLACE.CREATE", payload)
 
 
+def update(sock, key, place_id, expected_version, patch):
+    return request(sock, key, "PLACE.UPDATE", {
+        "place_id": place_id, "expected_version": expected_version, "patch": patch,
+    })
+
+
+def delete(sock, key, place_id, expected_version):
+    return request(sock, key, "PLACE.DELETE", {
+        "place_id": place_id, "expected_version": expected_version,
+    })
+
+
 def check_create(alice, bob, anon, db):
     check_error(create(anon, "create-anon", {
         "place_id": uuid(200), "name": "Ẩn danh", "address": "HN", "category": "FOOD",
@@ -200,22 +212,101 @@ def check_create(alice, bob, anon, db):
     assert json.loads(changes[1][4]) == note_place
 
 
+def check_update_delete(alice, alice2, bob, anon, share, db):
+    check_error(update(anon, "upd-anon", uuid(200), 1, {"name": "Ẩn danh"}), "AUTH_REQUIRED")
+    check_error(delete(anon, "del-anon", uuid(200), 1), "AUTH_REQUIRED")
+    check_error(update(alice, "upd-empty", uuid(200), 1, {}), "VALIDATION_ERROR")
+    check_error(update(alice, "upd-zero-ver", uuid(200), 0, {"name": "A"}), "VALIDATION_ERROR")
+    check_error(delete(alice, "del-zero-ver", uuid(200), 0), "VALIDATION_ERROR")
+    check_error(request(alice, "del-extra", "PLACE.DELETE", {
+        "place_id": uuid(200), "expected_version": 1, "force": True,
+    }), "VALIDATION_ERROR")
+
+    check_error(update(bob, "upd-foreign", uuid(200), 1, {"name": "Của Bob"}), "NOT_FOUND")
+    check_error(delete(bob, "del-foreign", uuid(200), 1), "NOT_FOUND")
+    check_error(update(alice, "upd-tombstone", uuid(2), 2, {"name": "Hồi sinh"}), "NOT_FOUND")
+    check_error(delete(alice, "del-tombstone", uuid(2), 2), "NOT_FOUND")
+
+    # PLACE-03: Hai phiên của Alice cùng giữ version 1; phiên thứ hai sửa gặp CONFLICT.
+    assert get(alice2, "alice2-before", uuid(200))["data"]["place"]["version"] == 1
+    first = update(alice, "upd-win", uuid(200).upper(), 1, {
+        "name": "Phở Bò Đặc Biệt", "note": "Thêm quẩy",
+    })
+    assert first["ok"] is True
+    v2 = first["data"]["place"]
+    assert v2["version"] == 2 and v2["name"] == "Phở Bò Đặc Biệt" and v2["note"] == "Thêm quẩy"
+    assert v2["address"] == "88 Cầu Giấy" and v2["category"] == "FOOD" and v2["source_type"] == "OWN"
+
+    conflict = update(alice2, "upd-stale", uuid(200), 1, {"name": "Ghi đè mù"})
+    assert conflict["ok"] is False
+    assert conflict["error"]["code"] == "CONFLICT" and conflict["error"]["current_version"] == 2
+
+    reloaded = get(alice2, "alice2-reload", uuid(200))["data"]["place"]
+    assert reloaded == v2
+    second = update(alice2, "upd-retry", uuid(200), 2, {"address": "99 Cầu Giấy"})
+    assert second["ok"] is True
+    v3 = second["data"]["place"]
+    assert v3["version"] == 3 and v3["address"] == "99 Cầu Giấy" and v3["name"] == "Phở Bò Đặc Biệt"
+
+    # Sửa bản sao SHARED giữ nguyên source_type, shared_by và source_share_id.
+    shared_upd = update(alice, "upd-shared", uuid(7), 1, {
+        "name": "Quán Bob (ghi chú Alice)", "note": "Tự ghi chú",
+    })
+    assert shared_upd["ok"] is True
+    shared_v2 = shared_upd["data"]["place"]
+    assert shared_v2["version"] == 2 and shared_v2["source_type"] == "SHARED"
+    assert shared_v2["shared_by"] == "bob" and shared_v2["source_share_id"] == share
+
+    # PLACE-04: Xóa sai version báo CONFLICT; xóa thành công tạo tombstone và phiên khác không thấy nữa.
+    del_conflict = delete(alice2, "del-stale", uuid(200), 2)
+    assert del_conflict["ok"] is False
+    assert del_conflict["error"]["code"] == "CONFLICT" and del_conflict["error"]["current_version"] == 3
+
+    deleted = delete(alice, "del-ok", uuid(200).upper(), 3)
+    assert deleted["ok"] is True
+    assert deleted["data"]["place_id"] == uuid(200) and deleted["data"]["version"] == 4
+    assert deleted["data"]["deleted_at"]
+
+    check_error(get(alice, "get-deleted-1", uuid(200)), "NOT_FOUND")
+    check_error(get(alice2, "get-deleted-2", uuid(200)), "NOT_FOUND")
+    assert uuid(200) not in ids(listing(alice2, "list-after-del", category="FOOD", after_id=uuid(199)))
+    check_error(update(alice2, "upd-deleted", uuid(200), 4, {"name": "Sau xóa"}), "NOT_FOUND")
+    check_error(delete(alice2, "del-deleted", uuid(200), 4), "NOT_FOUND")
+    check_error(create(alice, "recreate-deleted", {
+        "place_id": uuid(200), "name": "Trùng tombstone", "address": "HN", "category": "FOOD",
+    }), "ID_CONFLICT")
+
+    db.execute("BEGIN IMMEDIATE")
+    check_error(update(alice, "upd-busy", uuid(201), 1, {"name": "Khi DB bận"}), "DB_BUSY")
+    check_error(delete(alice, "del-busy", uuid(201), 1), "DB_BUSY")
+    db.rollback()
+    assert get(alice, "after-busy", uuid(201))["data"]["place"]["version"] == 1
+
+    log_200 = db.execute(
+        "SELECT version,op,payload_json FROM change_log WHERE place_id=? ORDER BY seq", (uuid(200),)
+    ).fetchall()
+    assert [row[:2] for row in log_200] == [(1, "CREATE"), (2, "UPDATE"), (3, "UPDATE"), (4, "DELETE")]
+    assert json.loads(log_200[1][2]) == v2 and json.loads(log_200[2][2]) == v3 and log_200[3][2] is None
+
+
 def plain_place_owner(db, place_id):
     return db.execute("SELECT owner_id FROM places WHERE id=?", (place_id,)).fetchone()[0]
 
 
 def run(server_path, db_path):
     with running_server(server_path, error="Account audit write failed", db_path=db_path) as (port, _):
-        with connect(port) as alice, connect(port) as bob, connect(port) as anon, \
-                closing(sqlite3.connect(db_path)) as db:
+        with connect(port) as alice, connect(port) as alice2, connect(port) as bob, \
+                connect(port) as anon, closing(sqlite3.connect(db_path)) as db:
             check_error(request(anon, "anonymous", "PLACE.LIST", {}), "AUTH_REQUIRED")
             check_error(get(anon, "anonymous-get", uuid(1)), "AUTH_REQUIRED")
             a = user(alice, "alice")
+            check_login(login(alice2, "login-alice-2", "alice"), a["user_id"])
             b = user(bob, "bob")
             share = fixtures(db, a["user_id"], b["user_id"])
             check_access(alice, bob, share)
             check_pages(alice, bob)
             check_create(alice, bob, anon, db)
+            check_update_delete(alice, alice2, bob, anon, share, db)
             check_error(request(alice, "spoof-list", "PLACE.LIST", {"owner_id": b["user_id"]}),
                         "VALIDATION_ERROR")
             check_error(request(alice, "spoof-get", "PLACE.GET",
@@ -236,6 +327,12 @@ def run(server_path, db_path):
             assert ("create-bad-0", a["user_id"], "PLACE.CREATE", "VALIDATION_ERROR") in audit
             assert ("create-plain", a["user_id"], "PLACE.CREATE", "OK") in audit
             assert ("create-retry", a["user_id"], "PLACE.CREATE", "ID_CONFLICT") in audit
+            assert ("upd-win", a["user_id"], "PLACE.UPDATE", "OK") in audit
+            assert ("upd-stale", a["user_id"], "PLACE.UPDATE", "CONFLICT") in audit
+            assert ("upd-empty", a["user_id"], "PLACE.UPDATE", "VALIDATION_ERROR") in audit
+            assert ("upd-foreign", b["user_id"], "PLACE.UPDATE", "NOT_FOUND") in audit
+            assert ("del-stale", a["user_id"], "PLACE.DELETE", "CONFLICT") in audit
+            assert ("del-ok", a["user_id"], "PLACE.DELETE", "OK") in audit
             assert ("own", a["user_id"], "PLACE.GET", "OK") in audit
             assert ("foreign-original", a["user_id"], "PLACE.GET", "NOT_FOUND") in audit
             assert ("combined", a["user_id"], "PLACE.LIST", "OK") in audit
@@ -249,7 +346,11 @@ def run(server_path, db_path):
             check_login(login(bob, "fresh", "bob"), b["user_id"])
             assert get(bob, "persisted", uuid(6))["data"]["place"]["name"] == "Bản gốc của Bob"
             check_login(login(alice, "fresh-alice", "alice"), a["user_id"])
-            assert get(alice, "persisted-created", uuid(200))["data"]["place"]["name"] == "Phở Bò"
+            assert get(alice, "persisted-created", uuid(201))["data"]["place"]["name"] == "Trà Sữa"
+            shared_persisted = get(alice, "persisted-shared", uuid(7))["data"]["place"]
+            assert shared_persisted["version"] == 2 and shared_persisted["name"] == "Quán Bob (ghi chú Alice)"
+            assert shared_persisted["source_type"] == "SHARED" and shared_persisted["source_share_id"] == share
+            check_error(get(alice, "deleted-after-restart", uuid(200)), "NOT_FOUND")
             check_error(create(alice, "retry-after-restart", {
                 "place_id": uuid(200), "name": "Phở Bò", "address": "88 Cầu Giấy", "category": "FOOD",
             }), "ID_CONFLICT")

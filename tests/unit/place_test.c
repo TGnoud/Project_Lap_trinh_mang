@@ -282,11 +282,224 @@ static void test_create_storage(void) {
     db_close(db);
 }
 
+static bool dummy_change_encoder(const PlaceRow *row, const char **payload_json,
+                                 int *payload_size, void *context) {
+    bool *allow = context;
+    if (!*allow) {
+        return false;
+    }
+    static char json_buf[256];
+    const int n = snprintf(json_buf, sizeof(json_buf),
+                           "{\"id\":\"%s\",\"version\":%lld}", row->id, (long long)row->version);
+    *payload_json = json_buf;
+    *payload_size = n;
+    return n > 0;
+}
+
+static void test_update_delete_validation(void) {
+    char id[PLACE_UUID_SIZE + 1];
+    int64_t expected_version = 0;
+    PlacePatch patch;
+
+    struct json_object *payload = json_tokener_parse(
+        "{\"place_id\":\"A0000000-0000-4000-8000-000000000001\","
+        "\"expected_version\":2,"
+        "\"patch\":{\"name\":\"Quán Mới\",\"note\":\"Tầng 2\"}}");
+    assert(place_update_request(payload, id, &expected_version, &patch));
+    assert(strcmp(id, FIRST) == 0 && expected_version == 2);
+    assert(patch.has_name && strcmp(patch.name, "Quán Mới") == 0);
+    assert(!patch.has_address && !patch.has_category && patch.has_note);
+    assert(strcmp(patch.note, "Tầng 2") == 0);
+    json_object_put(payload);
+
+    payload = json_tokener_parse(
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\","
+        "\"expected_version\":1,"
+        "\"patch\":{\"address\":\"99 HN\",\"category\":\"COFFEE\",\"note\":\"\"}}");
+    assert(place_update_request(payload, id, &expected_version, &patch));
+    assert(!patch.has_name && patch.has_address && patch.has_category && patch.has_note);
+    assert(patch.note_size == 0 && strcmp(patch.category, "COFFEE") == 0);
+    json_object_put(payload);
+
+    const char *bad_updates[] = {
+        "{}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{},\"extra\":1}",
+        "{\"place_id\":\"bad\",\"expected_version\":1,\"patch\":{\"name\":\"A\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":0,\"patch\":{\"name\":\"A\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":-1,\"patch\":{\"name\":\"A\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":\"1\",\"patch\":{\"name\":\"A\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":[]}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{\"version\":9}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{\"name\":\"\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{\"address\":\"A\\u0000B\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{\"category\":\"CAFE\"}}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"patch\":{\"note\":123}}",
+    };
+    for (size_t i = 0; i < sizeof(bad_updates) / sizeof(bad_updates[0]); ++i) {
+        payload = json_tokener_parse(bad_updates[i]);
+        assert(!place_update_request(payload, id, &expected_version, &patch));
+        json_object_put(payload);
+    }
+
+    payload = json_tokener_parse(
+        "{\"place_id\":\"A0000000-0000-4000-8000-000000000001\",\"expected_version\":3}");
+    assert(place_delete_request(payload, id, &expected_version));
+    assert(strcmp(id, FIRST) == 0 && expected_version == 3);
+    json_object_put(payload);
+
+    const char *bad_deletes[] = {
+        "{}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\"}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":0}",
+        "{\"place_id\":\"a0000000-0000-4000-8000-000000000001\",\"expected_version\":1,\"x\":2}",
+        "{\"place_id\":\"bad\",\"expected_version\":1}",
+    };
+    for (size_t i = 0; i < sizeof(bad_deletes) / sizeof(bad_deletes[0]); ++i) {
+        payload = json_tokener_parse(bad_deletes[i]);
+        assert(!place_delete_request(payload, id, &expected_version));
+        json_object_put(payload);
+    }
+
+    struct json_object *req_id = json_object_new_string("r-del");
+    struct json_object *del_resp = place_delete_response(req_id, FIRST, 4, "2026-12-05T10:00:00Z");
+    assert(del_resp != NULL);
+    struct json_object *data = json_object_object_get(del_resp, "data");
+    assert(strcmp(json_object_get_string(json_object_object_get(data, "place_id")), FIRST) == 0);
+    assert(json_object_get_int64(json_object_object_get(data, "version")) == 4);
+    assert(strcmp(json_object_get_string(json_object_object_get(data, "deleted_at")),
+                  "2026-12-05T10:00:00Z") == 0);
+    json_object_put(del_resp);
+
+    struct json_object *conflict_resp = place_conflict_response(req_id, 5);
+    assert(conflict_resp != NULL);
+    struct json_object *err = json_object_object_get(conflict_resp, "error");
+    assert(strcmp(json_object_get_string(json_object_object_get(err, "code")), "CONFLICT") == 0);
+    assert(json_object_get_int64(json_object_object_get(err, "current_version")) == 5);
+    json_object_put(conflict_resp);
+    json_object_put(req_id);
+}
+
+static void test_update_delete_storage(void) {
+    sqlite3 *db;
+    assert(db_open(":memory:", &db) == 0 && db_migrate(db, NULL) == DB_OK);
+    assert(db_exec(db,
+        "INSERT INTO users(id,username,password_salt,password_hash,kdf_iterations,created_at)"
+        " VALUES(1,'alice',X'00',X'00',600000,'2026-12-03T01:00:00Z'),"
+        " (2,'bob',X'00',X'00',600000,'2026-12-03T01:00:00Z');"
+        "INSERT INTO sessions(id,user_id,token_hash,created_at,expires_at)"
+        " VALUES(10,1,X'01','2026-12-03T01:00:00Z','2099-01-01T00:00:00Z'),"
+        " (20,2,X'02','2026-12-03T01:00:00Z','2099-01-01T00:00:00Z');"
+        "INSERT INTO places(id,owner_id,name,address,category,version,source_type,created_at,updated_at)"
+        " VALUES('a0000000-0000-4000-8000-000000000009',2,'Bob Source','HN','FOOD',1,'OWN','t0','t0');"
+        "INSERT INTO shares(id,sender_id,recipient_id,source_place_id,source_version,snapshot_json,created_at)"
+        " VALUES(77,2,1,'a0000000-0000-4000-8000-000000000009',1,'{}','now');"
+        "INSERT INTO places(id,owner_id,name,address,category,note,version,source_type,created_at,updated_at)"
+        " VALUES('a0000000-0000-4000-8000-000000000001',1,'Cafe A','HN','COFFEE','old',1,'OWN','t0','t0');"
+        "INSERT INTO places(id,owner_id,name,address,category,version,source_type,created_at,updated_at,deleted_at)"
+        " VALUES('a0000000-0000-4000-8000-000000000002',1,'Tombstone','HN','FOOD',2,'OWN','t0','t0','del');"
+        "INSERT INTO places(id,owner_id,name,address,category,note,version,source_type,source_share_id,shared_by,created_at,updated_at)"
+        " VALUES('a0000000-0000-4000-8000-000000000003',1,'Shared','HN','FOOD','',1,'SHARED',77,'bob','t0','t0');") == DB_OK);
+
+    const AccountRequest alice_upd = {
+        .connection_id = 1, .user_id = 1, .request_id = "u1", .request_id_size = 2,
+        .action = "PLACE.UPDATE",
+    };
+    const AccountRequest alice_del = {
+        .connection_id = 1, .user_id = 1, .request_id = "d1", .request_id_size = 2,
+        .action = "PLACE.DELETE",
+    };
+    const AccountRequest bob_req = {
+        .connection_id = 2, .user_id = 2, .request_id = "b1", .request_id_size = 2,
+        .action = "PLACE.UPDATE",
+    };
+    const AccountRequest anon_req = {
+        .connection_id = 3, .user_id = 0, .request_id = "a0", .request_id_size = 2,
+        .action = "PLACE.UPDATE",
+    };
+
+    PlacePatch patch = {
+        .has_name = true, .name = "Cafe Moi", .name_size = 8,
+        .has_note = true, .note = "Tang 2", .note_size = 6,
+    };
+    PlaceRow updated;
+    int64_t current_version = -1;
+    int64_t new_version = -1;
+    bool allow_encode = true;
+
+    assert(place_update(db, 0, &anon_req, FIRST, 1, &patch, "t1",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_AUTH_REQUIRED);
+    assert(place_update(db, 20, &bob_req, FIRST, 1, &patch, "t1",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_NOT_FOUND);
+    assert(place_update(db, 10, &alice_upd, SECOND, 2, &patch, "t1",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_NOT_FOUND);
+    assert(place_update(db, 10, &alice_upd, FIRST, 9, &patch, "t1",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_CONFLICT);
+    assert(current_version == 1);
+
+    assert(place_update(db, 10, &alice_upd, FIRST, 1, &patch, "t1",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_OK);
+    assert(updated.version == 2 && strcmp(updated.name, "Cafe Moi") == 0 &&
+           strcmp(updated.address, "HN") == 0 && strcmp(updated.note, "Tang 2") == 0 &&
+           strcmp(updated.updated_at, "t1") == 0);
+    assert(count_rows(db, "SELECT COUNT(*) FROM change_log WHERE place_id='a0000000-0000-4000-8000-000000000001' AND op='UPDATE' AND version=2;") == 1);
+    assert(place_update(db, 10, &alice_upd, FIRST, 1, &patch, "t2",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_CONFLICT);
+    assert(current_version == 2);
+
+    PlacePatch shared_patch = {
+        .has_address = true, .address = "HCM", .address_size = 3,
+        .has_category = true, .category = "OTHER",
+    };
+    assert(place_update(db, 10, &alice_upd, THIRD, 1, &shared_patch, "t2",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_OK);
+    assert(updated.version == 2 && strcmp(updated.source_type, "SHARED") == 0 &&
+           strcmp(updated.shared_by, "bob") == 0 && updated.source_share_id == 77);
+
+    allow_encode = false;
+    assert(place_update(db, 10, &alice_upd, FIRST, 2, &patch, "t3",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_INTERNAL_ERROR);
+    allow_encode = true;
+    assert(count_rows(db, "SELECT version FROM places WHERE id='a0000000-0000-4000-8000-000000000001';") == 2);
+
+    // Kiểm tra nhánh không khớp CAS ở tầng repository.
+    assert(place_update_cas(db, 1, &updated, 99) == DB_CONSTRAINT);
+    assert(place_mark_deleted(db, 1, FIRST, 99, 100, "t3") == DB_CONSTRAINT);
+
+    assert(place_delete(db, 0, &anon_req, FIRST, 2, "t3", &new_version, &current_version) == ACCOUNT_AUTH_REQUIRED);
+    assert(place_delete(db, 20, &bob_req, FIRST, 2, "t3", &new_version, &current_version) == ACCOUNT_NOT_FOUND);
+    assert(place_delete(db, 10, &alice_del, FIRST, 1, "t3", &new_version, &current_version) == ACCOUNT_CONFLICT);
+    assert(current_version == 2);
+    assert(place_delete(db, 10, &alice_del, FIRST, 2, "t3", &new_version, &current_version) == ACCOUNT_OK);
+    assert(new_version == 3);
+    assert(count_rows(db, "SELECT COUNT(*) FROM places WHERE id='a0000000-0000-4000-8000-000000000001' AND deleted_at='t3' AND version=3;") == 1);
+    assert(count_rows(db, "SELECT COUNT(*) FROM change_log WHERE place_id='a0000000-0000-4000-8000-000000000001' AND op='DELETE' AND version=3 AND payload_json IS NULL;") == 1);
+    assert(place_delete(db, 10, &alice_del, FIRST, 3, "t4", &new_version, &current_version) == ACCOUNT_NOT_FOUND);
+
+    // Khi audit thất bại, toàn bộ update/delete và change_log phải rollback.
+    assert(db_exec(db,
+        "CREATE TRIGGER block_audit BEFORE INSERT ON activity_log "
+        "WHEN NEW.result_code = 'OK' BEGIN SELECT RAISE(ABORT, 'audit blocked'); END;") == DB_OK);
+    assert(place_update(db, 10, &alice_upd, THIRD, 2, &patch, "t4",
+                        dummy_change_encoder, &allow_encode, &updated, &current_version) == ACCOUNT_INTERNAL_ERROR);
+    assert(place_delete(db, 10, &alice_del, THIRD, 2, "t4", &new_version, &current_version) == ACCOUNT_INTERNAL_ERROR);
+    assert(count_rows(db, "SELECT COUNT(*) FROM places WHERE id='a0000000-0000-4000-8000-000000000003' AND version=2 AND deleted_at IS NULL;") == 1);
+    db_close(db);
+
+    assert(db_open(":memory:", &db) == 0);
+    assert(place_update_cas(db, 1, &updated, 1) == DB_ERROR);
+    assert(place_mark_deleted(db, 1, FIRST, 1, 2, "t4") == DB_ERROR);
+    db_close(db);
+}
+
 int main(void) {
     test_validation();
     test_create_validation();
+    test_update_delete_validation();
     test_scope_and_order();
     test_create_storage();
+    test_update_delete_storage();
     test_page_budget();
     return 0;
 }

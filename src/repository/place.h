@@ -3,6 +3,7 @@
 
 #include "repository/db.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -40,11 +41,29 @@ typedef struct {
     int64_t source_share_id;
 } PlaceRow;
 
+typedef struct {
+    bool has_name;
+    bool has_address;
+    bool has_category;
+    bool has_note;
+    char name[PLACE_NAME_MAX + 1];
+    char address[PLACE_ADDRESS_MAX + 1];
+    char category[8];
+    char note[PLACE_NOTE_MAX + 1];
+    int name_size;
+    int address_size;
+    int note_size;
+} PlacePatch;
+
 /* rows must have space for filter->limit + 1 entries, including one lookahead. */
 DbStatus place_select_page(sqlite3 *db, int64_t owner, const PlaceFilter *filter,
                            PlaceRow *rows, size_t *count);
 DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *row, size_t *count);
 DbStatus place_insert_own(sqlite3 *db, int64_t owner, const PlaceRow *row);
+DbStatus place_update_cas(sqlite3 *db, int64_t owner, const PlaceRow *row,
+                          int64_t expected_version);
+DbStatus place_mark_deleted(sqlite3 *db, int64_t owner, const char *id, int64_t expected_version,
+                            int64_t new_version, const char *utc);
 DbStatus place_insert_change(sqlite3 *db, int64_t owner, const char *place_id, int64_t version,
                              const char *op, const char *payload_json, int payload_size,
                              const char *utc);

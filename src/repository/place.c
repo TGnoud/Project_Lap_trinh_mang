@@ -90,6 +90,13 @@ DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *
     return db_map_error(rc);
 }
 
+static DbStatus finish_cas_write(sqlite3 *db, int step) {
+    if (step == SQLITE_DONE) {
+        return sqlite3_changes(db) == 1 ? DB_OK : DB_CONSTRAINT;
+    }
+    return db_map_error(step) == DB_BUSY ? DB_BUSY : DB_ERROR;
+}
+
 DbStatus place_insert_own(sqlite3 *db, int64_t owner, const PlaceRow *row) {
     static const char sql[] =
         "INSERT INTO places(id,owner_id,name,address,category,note,version,created_at,updated_at,source_type)"
@@ -109,12 +116,56 @@ DbStatus place_insert_own(sqlite3 *db, int64_t owner, const PlaceRow *row) {
         sqlite3_bind_int64(stmt, 7, row->version) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 8, row->created_at, -1, SQLITE_STATIC) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 9, row->updated_at, -1, SQLITE_STATIC) == SQLITE_OK) {
-        const int step = sqlite3_step(stmt);
-        if (step == SQLITE_DONE) {
-            status = sqlite3_changes(db) == 0 ? DB_CONSTRAINT : DB_OK;
-        } else if (db_map_error(step) == DB_BUSY) {
-            status = DB_BUSY;
-        }
+        status = finish_cas_write(db, sqlite3_step(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus place_update_cas(sqlite3 *db, int64_t owner, const PlaceRow *row,
+                          int64_t expected_version) {
+    // Khớp cả version và deleted_at IS NULL để đảm bảo CAS không ghi đè tombstone.
+    static const char sql[] =
+        "UPDATE places SET name=?1,address=?2,category=?3,note=?4,version=?5,updated_at=?6"
+        " WHERE id=?7 AND owner_id=?8 AND version=?9 AND deleted_at IS NULL;";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_text(stmt, 1, row->name, row->name_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, row->address, row->address_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, row->category, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 4, row->note, row->note_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 5, row->version) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 6, row->updated_at, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 7, row->id, PLACE_UUID_SIZE, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 8, owner) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 9, expected_version) == SQLITE_OK) {
+        status = finish_cas_write(db, sqlite3_step(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus place_mark_deleted(sqlite3 *db, int64_t owner, const char *id, int64_t expected_version,
+                            int64_t new_version, const char *utc) {
+    static const char sql[] =
+        "UPDATE places SET version=?1,updated_at=?2,deleted_at=?2"
+        " WHERE id=?3 AND owner_id=?4 AND version=?5 AND deleted_at IS NULL;";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_int64(stmt, 1, new_version) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, utc, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, id, PLACE_UUID_SIZE, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 4, owner) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 5, expected_version) == SQLITE_OK) {
+        status = finish_cas_write(db, sqlite3_step(stmt));
     }
     sqlite3_finalize(stmt);
     return status;
