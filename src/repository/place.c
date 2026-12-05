@@ -89,3 +89,60 @@ DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *
     sqlite3_finalize(stmt);
     return db_map_error(rc);
 }
+
+DbStatus place_insert_own(sqlite3 *db, int64_t owner, const PlaceRow *row) {
+    static const char sql[] =
+        "INSERT INTO places(id,owner_id,name,address,category,note,version,created_at,updated_at,source_type)"
+        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'OWN') ON CONFLICT(id) DO NOTHING;";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_text(stmt, 1, row->id, PLACE_UUID_SIZE, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, owner) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, row->name, row->name_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 4, row->address, row->address_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 5, row->category, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 6, row->note, row->note_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 7, row->version) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 8, row->created_at, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 9, row->updated_at, -1, SQLITE_STATIC) == SQLITE_OK) {
+        const int step = sqlite3_step(stmt);
+        if (step == SQLITE_DONE) {
+            status = sqlite3_changes(db) == 0 ? DB_CONSTRAINT : DB_OK;
+        } else if (db_map_error(step) == DB_BUSY) {
+            status = DB_BUSY;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus place_insert_change(sqlite3 *db, int64_t owner, const char *place_id, int64_t version,
+                             const char *op, const char *payload_json, int payload_size,
+                             const char *utc) {
+    static const char sql[] =
+        "INSERT INTO change_log(owner_id,place_id,version,op,payload_json,created_at)"
+        " VALUES(?1,?2,?3,?4,?5,?6);";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    const int payload_bind = payload_json != NULL
+        ? sqlite3_bind_text(stmt, 5, payload_json, payload_size, SQLITE_STATIC)
+        : sqlite3_bind_null(stmt, 5);
+    DbStatus status = DB_ERROR;
+    if (payload_bind == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 1, owner) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, place_id, PLACE_UUID_SIZE, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 3, version) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 4, op, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 6, utc, -1, SQLITE_STATIC) == SQLITE_OK) {
+        status = db_map_error(sqlite3_step(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}

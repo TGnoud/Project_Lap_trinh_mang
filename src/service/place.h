@@ -11,5 +11,7 @@ bool place_valid_source(const char *source_type);
 /* A NULL id requests a page using filter. */
 AccountStatus place_read(sqlite3 *db, int64_t session_id, int64_t owner, const char *id,
                          const PlaceFilter *filter, PlaceRow *rows, size_t *count);
+AccountStatus place_create(sqlite3 *db, int64_t session_id, const AccountRequest *request,
+                           const PlaceRow *row, const char *change_payload, int change_size);
 
 #endif

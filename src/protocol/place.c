@@ -47,9 +47,71 @@ bool place_list_request(struct json_object *payload, PlaceFilter *filter) {
     return true;
 }
 
+static bool copy_string_field(struct json_object *value, int min_size, int max_size,
+                              bool allow_nul, char *output, int *out_size) {
+    if (!json_object_is_type(value, json_type_string)) {
+        return false;
+    }
+    const char *text = json_object_get_string(value);
+    const int size = json_object_get_string_len(value);
+    if (size < min_size || size > max_size ||
+        (!allow_nul && strlen(text) != (size_t)size)) {
+        return false;
+    }
+    memcpy(output, text, (size_t)size);
+    output[size] = '\0';
+    if (out_size != NULL) {
+        *out_size = size;
+    }
+    return true;
+}
+
 bool place_get_request(struct json_object *payload, char id[PLACE_UUID_SIZE + 1]) {
     return json_object_object_length(payload) == 1 &&
            uuid_value(json_object_object_get(payload, "place_id"), id);
+}
+
+bool place_create_request(struct json_object *payload, PlaceRow *row) {
+    *row = (PlaceRow){.version = 1, .source_type = "OWN"};
+    bool has_id = false;
+    bool has_name = false;
+    bool has_address = false;
+    bool has_category = false;
+    json_object_object_foreach(payload, key, value) {
+        if (strcmp(key, "place_id") == 0) {
+            if (!uuid_value(value, row->id)) {
+                return false;
+            }
+            has_id = true;
+        } else if (strcmp(key, "name") == 0) {
+            if (!copy_string_field(value, 1, PLACE_NAME_MAX, false,
+                                   row->name, &row->name_size)) {
+                return false;
+            }
+            has_name = true;
+        } else if (strcmp(key, "address") == 0) {
+            if (!copy_string_field(value, 1, PLACE_ADDRESS_MAX, false,
+                                   row->address, &row->address_size)) {
+                return false;
+            }
+            has_address = true;
+        } else if (strcmp(key, "category") == 0) {
+            const char *category = string_value(value);
+            if (category == NULL || !place_valid_category(category)) {
+                return false;
+            }
+            memcpy(row->category, category, strlen(category) + 1);
+            has_category = true;
+        } else if (strcmp(key, "note") == 0) {
+            if (!copy_string_field(value, 0, PLACE_NOTE_MAX, true,
+                                   row->note, &row->note_size)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return has_id && has_name && has_address && has_category;
 }
 
 static struct json_object *place_json(const PlaceRow *row) {

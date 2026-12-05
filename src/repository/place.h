@@ -44,5 +44,9 @@ typedef struct {
 DbStatus place_select_page(sqlite3 *db, int64_t owner, const PlaceFilter *filter,
                            PlaceRow *rows, size_t *count);
 DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *row, size_t *count);
+DbStatus place_insert_own(sqlite3 *db, int64_t owner, const PlaceRow *row);
+DbStatus place_insert_change(sqlite3 *db, int64_t owner, const char *place_id, int64_t version,
+                             const char *op, const char *payload_json, int payload_size,
+                             const char *utc);
 
 #endif

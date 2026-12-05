@@ -134,6 +134,76 @@ def check_pages(alice, bob):
                 "VALIDATION_ERROR")
 
 
+def create(sock, key, payload):
+    return request(sock, key, "PLACE.CREATE", payload)
+
+
+def check_create(alice, bob, anon, db):
+    check_error(create(anon, "create-anon", {
+        "place_id": uuid(200), "name": "Ẩn danh", "address": "HN", "category": "FOOD",
+    }), "AUTH_REQUIRED")
+
+    bad_payloads = [
+        {"place_id": uuid(201), "name": "", "address": "HN", "category": "FOOD"},
+        {"place_id": uuid(201), "name": "A", "category": "FOOD"},
+        {"place_id": uuid(201), "name": "A", "address": "HN", "category": "BAD"},
+        {"place_id": uuid(201), "name": "A", "address": "HN", "category": "FOOD", "owner_id": 2},
+    ]
+    for index, payload in enumerate(bad_payloads):
+        check_error(create(alice, f"create-bad-{index}", payload), "VALIDATION_ERROR")
+
+    created_plain = create(alice, "create-plain", {
+        "place_id": uuid(200).upper(), "name": "Phở Bò", "address": "88 Cầu Giấy", "category": "FOOD",
+    })
+    assert created_plain["ok"] is True
+    plain_place = created_plain["data"]["place"]
+    assert plain_place["id"] == uuid(200) and plain_place["version"] == 1
+    assert plain_place["source_type"] == "OWN" and plain_place["note"] == ""
+    assert plain_place["created_at"] == plain_place["updated_at"]
+    assert get(alice, "get-plain", uuid(200))["data"]["place"] == plain_place
+
+    created_note = create(alice, "create-note", {
+        "place_id": uuid(201), "name": "Trà Sữa", "address": "15 Xuân Thủy",
+        "category": "COFFEE", "note": "Tầng 2 ☕",
+    })
+    assert created_note["ok"] is True
+    note_place = created_note["data"]["place"]
+    assert note_place["note"] == "Tầng 2 ☕" and note_place["version"] == 1
+    assert uuid(200) in ids(listing(alice, "list-created-food", category="FOOD", after_id=uuid(199)))
+
+    # Thử lại cùng ID, trùng ID tombstone và trùng ID người khác đều trả ID_CONFLICT.
+    check_error(create(alice, "create-retry", {
+        "place_id": uuid(200), "name": "Phở Bò", "address": "88 Cầu Giấy", "category": "FOOD",
+    }), "ID_CONFLICT")
+    check_error(create(alice, "create-tombstone", {
+        "place_id": uuid(2), "name": "Trùng tombstone", "address": "12", "category": "COFFEE",
+    }), "ID_CONFLICT")
+    check_error(create(bob, "create-other-user", {
+        "place_id": uuid(200), "name": "Chiếm ID", "address": "HN", "category": "FOOD",
+    }), "ID_CONFLICT")
+    check_error(get(bob, "bob-cannot-read-created", uuid(200)), "NOT_FOUND")
+
+    db.execute("BEGIN IMMEDIATE")
+    check_error(create(alice, "create-busy", {
+        "place_id": uuid(202), "name": "Khi DB bận", "address": "HN", "category": "OTHER",
+    }), "DB_BUSY")
+    db.rollback()
+    check_error(get(alice, "busy-not-committed", uuid(202)), "NOT_FOUND")
+
+    changes = db.execute(
+        "SELECT owner_id,place_id,version,op,payload_json FROM change_log ORDER BY seq"
+    ).fetchall()
+    assert len(changes) == 2
+    assert changes[0][:4] == (plain_place_owner(db, uuid(200)), uuid(200), 1, "CREATE")
+    assert json.loads(changes[0][4]) == plain_place
+    assert changes[1][1:4] == (uuid(201), 1, "CREATE")
+    assert json.loads(changes[1][4]) == note_place
+
+
+def plain_place_owner(db, place_id):
+    return db.execute("SELECT owner_id FROM places WHERE id=?", (place_id,)).fetchone()[0]
+
+
 def run(server_path, db_path):
     with running_server(server_path, error="Account audit write failed", db_path=db_path) as (port, _):
         with connect(port) as alice, connect(port) as bob, connect(port) as anon, \
@@ -145,6 +215,7 @@ def run(server_path, db_path):
             share = fixtures(db, a["user_id"], b["user_id"])
             check_access(alice, bob, share)
             check_pages(alice, bob)
+            check_create(alice, bob, anon, db)
             check_error(request(alice, "spoof-list", "PLACE.LIST", {"owner_id": b["user_id"]}),
                         "VALIDATION_ERROR")
             check_error(request(alice, "spoof-get", "PLACE.GET",
@@ -161,6 +232,10 @@ def run(server_path, db_path):
             check_error(request(bob, "revoked", "PLACE.LIST", {}), "SESSION_REVOKED")
             audit = db.execute("SELECT request_id,user_id,action,result_code FROM activity_log").fetchall()
             assert ("anonymous", None, "PLACE.LIST", "AUTH_REQUIRED") in audit
+            assert ("create-anon", None, "PLACE.CREATE", "AUTH_REQUIRED") in audit
+            assert ("create-bad-0", a["user_id"], "PLACE.CREATE", "VALIDATION_ERROR") in audit
+            assert ("create-plain", a["user_id"], "PLACE.CREATE", "OK") in audit
+            assert ("create-retry", a["user_id"], "PLACE.CREATE", "ID_CONFLICT") in audit
             assert ("own", a["user_id"], "PLACE.GET", "OK") in audit
             assert ("foreign-original", a["user_id"], "PLACE.GET", "NOT_FOUND") in audit
             assert ("combined", a["user_id"], "PLACE.LIST", "OK") in audit
@@ -169,10 +244,15 @@ def run(server_path, db_path):
             assert ("revoked", b["user_id"], "PLACE.LIST", "SESSION_REVOKED") in audit
 
     with running_server(server_path, db_path=db_path) as (port, _):
-        with connect(port) as bob, connect(port) as stale:
+        with connect(port) as bob, connect(port) as alice, connect(port) as stale:
             check_error(resume(stale, "revoked-restart", b["token"]), "SESSION_REVOKED")
             check_login(login(bob, "fresh", "bob"), b["user_id"])
             assert get(bob, "persisted", uuid(6))["data"]["place"]["name"] == "Bản gốc của Bob"
+            check_login(login(alice, "fresh-alice", "alice"), a["user_id"])
+            assert get(alice, "persisted-created", uuid(200))["data"]["place"]["name"] == "Phở Bò"
+            check_error(create(alice, "retry-after-restart", {
+                "place_id": uuid(200), "name": "Phở Bò", "address": "88 Cầu Giấy", "category": "FOOD",
+            }), "ID_CONFLICT")
 
 
 if __name__ == "__main__":

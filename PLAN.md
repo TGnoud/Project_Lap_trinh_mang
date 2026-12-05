@@ -4,7 +4,7 @@ Cập nhật ngày 23/11/2026. Kế hoạch 4 tuần dành cho CLI client và se
 
 ## 1. Phạm vi và tài liệu đã đọc
 
-Repo có tài liệu môn học và code mẫu C. Đã đọc **71 tệp .c/.h** trong `1-Chap1` đến `4-Chap4` (24/11/25/11 tệp), kể cả ví dụ trong `temp/`, cùng hai Makefile bài lab. D01 có CMake, cấu hình và unit test C. D02 có server và client TCP nhận một kết nối rồi đóng. D03 bổ sung frame JSON UTF-8 và demo echo trên kết nối đó. D04 chuyển server echo sang `poll()` non-blocking với RX, TX và deadline theo kết nối (`connection.c`, `poll_server.c`). D05 tách xử lý sang worker hữu hạn (256 nghiệp vụ, 128 xác thực) và báo hoàn tất về vòng `poll()` qua pipe non-blocking kèm `connection_id`. D06 thêm lược đồ SQLite 8 bảng, migration trước `listen()`, WAL, foreign keys và giao dịch. D07 thêm dispatcher và lệnh `PING` qua CLI/TCP. Các chức năng nghiệp vụ và bài đo tải thuộc các tuần tiếp theo. [PROGRESS.md](PROGRESS.md) ghi các lần kiểm trên WSL.
+Repo có tài liệu môn học và code mẫu C. Đã đọc **71 tệp .c/.h** trong `1-Chap1` đến `4-Chap4` (24/11/25/11 tệp), kể cả ví dụ trong `temp/`, cùng hai Makefile bài lab. D01 có CMake, cấu hình và unit test C. D02 có server và client TCP nhận một kết nối rồi đóng. D03 bổ sung frame JSON UTF-8 và demo echo trên kết nối đó. D04 chuyển server echo sang `poll()` non-blocking với RX, TX và deadline theo kết nối (`connection.c`, `poll_server.c`). D05 tách xử lý sang worker hữu hạn (256 nghiệp vụ, 128 xác thực) và báo hoàn tất về vòng `poll()` qua pipe non-blocking kèm `connection_id`. D06 thêm lược đồ SQLite 8 bảng, migration trước `listen()`, WAL, foreign keys và giao dịch. D07 thêm dispatcher và lệnh `PING` qua CLI/TCP. D08–D10 thêm tài khoản/phiên và đọc/liệt kê địa điểm. D11 bổ sung `PLACE.CREATE` với UUID ổn định, `ID_CONFLICT`, `change_log` và audit trong cùng transaction. Các chức năng nghiệp vụ còn lại và bài đo tải thuộc các task sau. [PROGRESS.md](PROGRESS.md) ghi các lần kiểm trên WSL.
 
 | Kiến thức | Giáo trình, theo số trang in | Code mẫu và ứng dụng |
 |---|---|---|
@@ -193,7 +193,7 @@ gcovr -r . "build/coverage-$RUN_ID" --filter 'src/' --no-markers --txt --print-s
 python3 scripts/check_coverage_inventory.py "build/coverage-$RUN_ID/coverage.json"
 ```
 
-Dùng GCC/gcov cùng version. ASan/UBSan là tùy chọn khi cần tìm lỗi bộ nhớ. Phạm vi W1 gồm cấu hình, socket, framing, vòng `poll()` nhiều kết nối, worker hữu hạn qua pipe, lược đồ SQLite và `PING` qua dispatcher/CLI. Coverage của các chức năng nghiệp vụ và benchmark sẽ được đo sau khi triển khai.
+Dùng GCC/gcov cùng version. ASan/UBSan là tùy chọn khi cần tìm lỗi bộ nhớ. Phạm vi hiện tại gồm nền W1, tài khoản/phiên (`D08`–`D09`) và đọc/tạo địa điểm (`D10`–`D11`). Coverage của các chức năng nghiệp vụ còn lại và benchmark sẽ được đo sau khi triển khai.
 
 ## 7. Đo tải TCP thật
 

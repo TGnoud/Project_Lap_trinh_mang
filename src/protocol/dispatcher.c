@@ -107,6 +107,7 @@ static struct json_object *dispatch_object(struct json_object *request, Dispatch
         {"AUTH.LOGOUT", COMMAND_LOGOUT, NULL},
         {"PLACE.LIST", COMMAND_PLACE_LIST, NULL},
         {"PLACE.GET", COMMAND_PLACE_GET, NULL},
+        {"PLACE.CREATE", COMMAND_PLACE_CREATE, NULL},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {

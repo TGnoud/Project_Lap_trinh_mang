@@ -54,3 +54,38 @@ AccountStatus place_read(sqlite3 *db, int64_t session_id, int64_t owner, const c
     }
     return id != NULL && *count == 0 ? ACCOUNT_NOT_FOUND : ACCOUNT_OK;
 }
+
+AccountStatus place_create(sqlite3 *db, int64_t session_id, const AccountRequest *request,
+                           const PlaceRow *row, const char *change_payload, int change_size) {
+    const AccountStatus session = session_check(db, session_id, request->user_id);
+    if (session != ACCOUNT_OK) {
+        return account_reject(db, request, session);
+    }
+    DbStatus status = db_begin_immediate(db);
+    if (status != DB_OK) {
+        return account_reject(db, request, account_storage_error(status));
+    }
+    status = place_insert_own(db, request->user_id, row);
+    if (status != DB_OK) {
+        db_rollback(db);
+        return account_reject(db, request, status == DB_CONSTRAINT ? ACCOUNT_ID_CONFLICT
+                                                                    : account_storage_error(status));
+    }
+    status = place_insert_change(db, request->user_id, row->id, row->version, "CREATE",
+                                 change_payload, change_size, row->created_at);
+    if (status != DB_OK) {
+        db_rollback(db);
+        return account_reject(db, request, account_storage_error(status));
+    }
+    const AccountStatus audit = account_audit_success(db, request, row->created_at);
+    if (audit != ACCOUNT_OK) {
+        db_rollback(db);
+        return audit;
+    }
+    status = db_commit(db);
+    if (status != DB_OK) {
+        db_rollback(db);
+        return account_reject(db, request, account_storage_error(status));
+    }
+    return ACCOUNT_OK;
+}

@@ -12,7 +12,8 @@
 #include <string.h>
 
 static bool place_command(RequestCommand command) {
-    return command == COMMAND_PLACE_LIST || command == COMMAND_PLACE_GET;
+    return command == COMMAND_PLACE_LIST || command == COMMAND_PLACE_GET ||
+           command == COMMAND_PLACE_CREATE;
 }
 
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
@@ -85,6 +86,7 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_LOGOUT] = "AUTH.LOGOUT",
         [COMMAND_PLACE_LIST] = "PLACE.LIST",
         [COMMAND_PLACE_GET] = "PLACE.GET",
+        [COMMAND_PLACE_CREATE] = "PLACE.CREATE",
     };
     return names[command];
 }
@@ -228,8 +230,55 @@ static struct json_object *account_reply(sqlite3 *db, const DispatchRequest *req
     return dispatch_error(request->id, account_status_code(status), "Account request failed");
 }
 
+static struct json_object *place_create_reply(sqlite3 *db, const DispatchRequest *request,
+                                              const WorkerMessage *job,
+                                              const AccountRequest *metadata) {
+    PlaceRow row;
+    if (!place_create_request(request->payload, &row)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Place request failed");
+    }
+    if (!account_format_utc(time(NULL), row.created_at)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Place request failed");
+    }
+    memcpy(row.updated_at, row.created_at, sizeof(row.updated_at));
+
+    struct json_object *reply = place_get_response(request->id, &row);
+    size_t reply_size = 0;
+    if (reply == NULL ||
+        json_object_to_json_string_length(reply, JSON_C_TO_STRING_PLAIN, &reply_size) == NULL ||
+        reply_size > FRAME_MAX_SIZE) {
+        json_object_put(reply);
+        return NULL;
+    }
+
+    struct json_object *data = json_object_object_get(reply, "data");
+    struct json_object *place = json_object_object_get(data, "place");
+    size_t change_size = 0;
+    const char *change_json = json_object_to_json_string_length(
+        place, JSON_C_TO_STRING_PLAIN, &change_size);
+    if (change_json == NULL) {
+        json_object_put(reply);
+        return NULL;
+    }
+
+    const AccountStatus status = place_create(
+        db, job->identity.session_id, metadata, &row, change_json, (int)change_size);
+    if (status == ACCOUNT_OK) {
+        return reply;
+    }
+    json_object_put(reply);
+    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+}
+
 static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *request,
                                        const WorkerMessage *job, const AccountRequest *metadata) {
+    if (request->command == COMMAND_PLACE_CREATE) {
+        return place_create_reply(db, request, job, metadata);
+    }
     const bool single = request->command == COMMAND_PLACE_GET;
     char id[PLACE_UUID_SIZE + 1];
     PlaceFilter filter;

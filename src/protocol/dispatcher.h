@@ -15,6 +15,7 @@ typedef enum {
     COMMAND_LOGOUT,
     COMMAND_PLACE_LIST,
     COMMAND_PLACE_GET,
+    COMMAND_PLACE_CREATE,
 } RequestCommand;
 
 typedef struct {
