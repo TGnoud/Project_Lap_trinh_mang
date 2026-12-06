@@ -203,3 +203,14 @@ AccountStatus place_delete(sqlite3 *db, int64_t session_id, const AccountRequest
     }
     return result;
 }
+
+AccountStatus place_sync(sqlite3 *db, int64_t session_id, int64_t owner, int64_t cursor,
+                         int limit, PlaceChangeRow *rows, size_t *count) {
+    *count = 0;
+    const AccountStatus session = session_check(db, session_id, owner);
+    if (session != ACCOUNT_OK) {
+        return session;
+    }
+    const DbStatus status = place_select_changes(db, owner, cursor, limit, rows, count);
+    return status == DB_OK ? ACCOUNT_OK : account_storage_error(status);
+}

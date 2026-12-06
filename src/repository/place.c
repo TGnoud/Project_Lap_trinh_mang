@@ -1,6 +1,7 @@
 #include "repository/place.h"
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PLACE_COLUMNS "id,name,address,category,note,version,source_type,created_at,updated_at," \
@@ -196,4 +197,73 @@ DbStatus place_insert_change(sqlite3 *db, int64_t owner, const char *place_id, i
     }
     sqlite3_finalize(stmt);
     return status;
+}
+
+void place_changes_free(PlaceChangeRow *rows, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        free(rows[i].payload_json);
+        rows[i].payload_json = NULL;
+    }
+}
+
+static bool read_change(sqlite3_stmt *stmt, PlaceChangeRow *row) {
+    *row = (PlaceChangeRow){0};
+    row->seq = sqlite3_column_int64(stmt, 0);
+    row->version = sqlite3_column_int64(stmt, 2);
+    if (row->seq <= 0 || row->version <= 0 ||
+        !read_text(stmt, 1, row->place_id, sizeof(row->place_id), NULL) ||
+        strlen(row->place_id) != PLACE_UUID_SIZE ||
+        !read_text(stmt, 3, row->op, sizeof(row->op), NULL) ||
+        !read_text(stmt, 5, row->created_at, sizeof(row->created_at), NULL)) {
+        return false;
+    }
+    if (sqlite3_column_type(stmt, 4) == SQLITE_NULL) {
+        return true;
+    }
+    const unsigned char *payload = sqlite3_column_text(stmt, 4);
+    const int bytes = sqlite3_column_bytes(stmt, 4);
+    if (payload == NULL || bytes <= 0) {
+        return false;
+    }
+    row->payload_json = malloc((size_t)bytes + 1);
+    if (row->payload_json == NULL) {
+        return false;
+    }
+    memcpy(row->payload_json, payload, (size_t)bytes);
+    row->payload_json[bytes] = '\0';
+    row->payload_size = bytes;
+    return true;
+}
+
+DbStatus place_select_changes(sqlite3 *db, int64_t owner, int64_t cursor, int limit,
+                              PlaceChangeRow *rows, size_t *count) {
+    static const char sql[] =
+        "SELECT seq,place_id,version,op,payload_json,created_at"
+        " FROM change_log WHERE owner_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3;";
+    sqlite3_stmt *stmt = NULL;
+    *count = 0;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 1, owner)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 2, cursor)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int(stmt, 3, limit + 1)) == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (!read_change(stmt, &rows[*count])) {
+                place_changes_free(rows, *count);
+                *count = 0;
+                sqlite3_finalize(stmt);
+                return DB_ERROR;
+            }
+            ++*count;
+        }
+        const DbStatus status = db_map_error(rc);
+        if (status != DB_OK) {
+            place_changes_free(rows, *count);
+            *count = 0;
+        }
+        sqlite3_finalize(stmt);
+        return status;
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
 }

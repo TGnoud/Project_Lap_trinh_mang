@@ -14,7 +14,7 @@
 static bool place_command(RequestCommand command) {
     return command == COMMAND_PLACE_LIST || command == COMMAND_PLACE_GET ||
            command == COMMAND_PLACE_CREATE || command == COMMAND_PLACE_UPDATE ||
-           command == COMMAND_PLACE_DELETE;
+           command == COMMAND_PLACE_DELETE || command == COMMAND_SYNC_PULL;
 }
 
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
@@ -90,6 +90,7 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_PLACE_CREATE] = "PLACE.CREATE",
         [COMMAND_PLACE_UPDATE] = "PLACE.UPDATE",
         [COMMAND_PLACE_DELETE] = "PLACE.DELETE",
+        [COMMAND_SYNC_PULL] = "SYNC.PULL",
     };
     return names[command];
 }
@@ -386,6 +387,46 @@ static struct json_object *place_delete_reply(sqlite3 *db, const DispatchRequest
     return dispatch_error(request->id, account_status_code(status), "Place request failed");
 }
 
+static struct json_object *finish_place_read(sqlite3 *db, const DispatchRequest *request,
+                                             const AccountRequest *metadata, AccountStatus status,
+                                             struct json_object *reply) {
+    if (status == ACCOUNT_OK) {
+        char utc[ACCOUNT_UTC_SIZE];
+        if (account_format_utc(time(NULL), utc)) {
+            status = account_audit_success(db, metadata, utc);
+        } else {
+            status = ACCOUNT_INTERNAL_ERROR;
+        }
+    } else {
+        account_reject(db, metadata, status);
+    }
+    if (status == ACCOUNT_OK) {
+        return reply;
+    }
+    json_object_put(reply);
+    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+}
+
+static struct json_object *place_sync_reply(sqlite3 *db, const DispatchRequest *request,
+                                            const WorkerMessage *job,
+                                            const AccountRequest *metadata) {
+    int64_t cursor = 0;
+    int limit = PLACE_DEFAULT_LIMIT;
+    AccountStatus status = ACCOUNT_INVALID_PAYLOAD;
+    struct json_object *reply = NULL;
+    if (place_sync_request(request->payload, &cursor, &limit)) {
+        PlaceChangeRow rows[PLACE_MAX_LIMIT + 1];
+        size_t count = 0;
+        status = place_sync(db, job->identity.session_id, metadata->user_id,
+                            cursor, limit, rows, &count);
+        if (status == ACCOUNT_OK) {
+            status = place_sync_response(request->id, cursor, rows, count, (size_t)limit, &reply);
+        }
+        place_changes_free(rows, count);
+    }
+    return finish_place_read(db, request, metadata, status, reply);
+}
+
 static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *request,
                                        const WorkerMessage *job, const AccountRequest *metadata) {
     if (request->command == COMMAND_PLACE_CREATE) {
@@ -396,6 +437,9 @@ static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *reque
     }
     if (request->command == COMMAND_PLACE_DELETE) {
         return place_delete_reply(db, request, job, metadata);
+    }
+    if (request->command == COMMAND_SYNC_PULL) {
+        return place_sync_reply(db, request, job, metadata);
     }
     const bool single = request->command == COMMAND_PLACE_GET;
     char id[PLACE_UUID_SIZE + 1];
@@ -418,21 +462,7 @@ static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *reque
             status = place_list_response(request->id, rows, count, (size_t)filter.limit, &reply);
         }
     }
-    if (status == ACCOUNT_OK) {
-        char utc[ACCOUNT_UTC_SIZE];
-        if (account_format_utc(time(NULL), utc)) {
-            status = account_audit_success(db, metadata, utc);
-        } else {
-            status = ACCOUNT_INTERNAL_ERROR;
-        }
-    } else {
-        account_reject(db, metadata, status);
-    }
-    if (status == ACCOUNT_OK) {
-        return reply;
-    }
-    json_object_put(reply);
-    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+    return finish_place_read(db, request, metadata, status, reply);
 }
 
 bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *context) {

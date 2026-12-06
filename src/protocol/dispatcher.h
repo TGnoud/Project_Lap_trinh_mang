@@ -18,6 +18,7 @@ typedef enum {
     COMMAND_PLACE_CREATE,
     COMMAND_PLACE_UPDATE,
     COMMAND_PLACE_DELETE,
+    COMMAND_SYNC_PULL,
 } RequestCommand;
 
 typedef struct {

@@ -14,6 +14,7 @@ bool place_update_request(struct json_object *payload, char id[PLACE_UUID_SIZE +
                           int64_t *expected_version, PlacePatch *patch);
 bool place_delete_request(struct json_object *payload, char id[PLACE_UUID_SIZE + 1],
                           int64_t *expected_version);
+bool place_sync_request(struct json_object *payload, int64_t *cursor, int *limit);
 
 struct json_object *place_get_response(struct json_object *id, const PlaceRow *row);
 struct json_object *place_delete_response(struct json_object *id, const char *place_id,
@@ -22,5 +23,9 @@ struct json_object *place_conflict_response(struct json_object *id, int64_t curr
 /* count includes a lookahead row when present. Caller owns *response on success. */
 AccountStatus place_list_response(struct json_object *id, const PlaceRow *rows, size_t count,
                                   size_t limit, struct json_object **response);
+/* count includes a lookahead row when present. Caller owns *response on success. */
+AccountStatus place_sync_response(struct json_object *id, int64_t cursor,
+                                  const PlaceChangeRow *rows, size_t count, size_t limit,
+                                  struct json_object **response);
 
 #endif

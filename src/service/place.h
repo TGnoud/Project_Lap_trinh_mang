@@ -23,5 +23,8 @@ AccountStatus place_update(sqlite3 *db, int64_t session_id, const AccountRequest
 AccountStatus place_delete(sqlite3 *db, int64_t session_id, const AccountRequest *request,
                            const char *id, int64_t expected_version, const char *utc,
                            int64_t *new_version, int64_t *current_version);
+/* rows must have space for limit + 1 entries, including one lookahead. */
+AccountStatus place_sync(sqlite3 *db, int64_t session_id, int64_t owner, int64_t cursor,
+                         int limit, PlaceChangeRow *rows, size_t *count);
 
 #endif

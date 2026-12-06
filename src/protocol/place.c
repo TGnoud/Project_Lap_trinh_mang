@@ -1,6 +1,7 @@
 #include "protocol/place.h"
 
 #include <json-c/json.h>
+#include <stdio.h>
 #include <string.h>
 
 static const char *string_value(struct json_object *value) {
@@ -293,6 +294,170 @@ AccountStatus place_list_response(struct json_object *id, const PlaceRow *rows, 
         return ACCOUNT_INTERNAL_ERROR;
     }
     const AccountStatus status = fill_page(page, data, items, rows, count, limit);
+    if (status != ACCOUNT_OK) {
+        json_object_put(page);
+    } else {
+        *response = page;
+    }
+    return status;
+}
+
+bool place_sync_request(struct json_object *payload, int64_t *cursor, int *limit) {
+    *limit = PLACE_DEFAULT_LIMIT;
+    bool has_cursor = false;
+    json_object_object_foreach(payload, key, value) {
+        if (strcmp(key, "cursor") == 0) {
+            if (!json_object_is_type(value, json_type_int)) {
+                return false;
+            }
+            const int64_t parsed = json_object_get_int64(value);
+            if (parsed < 0) {
+                return false;
+            }
+            *cursor = parsed;
+            has_cursor = true;
+        } else if (strcmp(key, "limit") == 0) {
+            const int64_t parsed = json_object_get_int64(value);
+            if (!json_object_is_type(value, json_type_int) || parsed < 1 ||
+                parsed > PLACE_MAX_LIMIT) {
+                return false;
+            }
+            *limit = (int)parsed;
+        } else {
+            return false;
+        }
+    }
+    return has_cursor;
+}
+
+static bool parse_change_place(const PlaceChangeRow *row, struct json_object **place) {
+    if (strcmp(row->op, "DELETE") == 0) {
+        *place = NULL;
+        return row->payload_json == NULL;
+    }
+    if (row->payload_json == NULL || row->payload_size <= 0) {
+        return false;
+    }
+    struct json_tokener *tokener = json_tokener_new();
+    if (tokener == NULL) {
+        return false;
+    }
+    struct json_object *obj = json_tokener_parse_ex(tokener, row->payload_json, row->payload_size);
+    const bool valid = obj != NULL &&
+                       json_tokener_get_error(tokener) == json_tokener_success &&
+                       json_tokener_get_parse_end(tokener) == (size_t)row->payload_size &&
+                       json_object_is_type(obj, json_type_object);
+    json_tokener_free(tokener);
+    if (!valid) {
+        json_object_put(obj);
+        return false;
+    }
+    *place = obj;
+    return true;
+}
+
+static struct json_object *change_json(const PlaceChangeRow *row) {
+    struct json_object *place = NULL;
+    if (!parse_change_place(row, &place)) {
+        return NULL;
+    }
+    struct json_object *item = json_object_new_object();
+    if (item == NULL) {
+        json_object_put(place);
+        return NULL;
+    }
+    const bool added_place = place != NULL
+        ? dispatch_add_field(item, "place", place)
+        : json_object_object_add(item, "place", NULL) == 0;
+    if (!added_place ||
+        !dispatch_add_field(item, "seq", json_object_new_int64(row->seq)) ||
+        !dispatch_add_field(item, "place_id", json_object_new_string(row->place_id)) ||
+        !dispatch_add_field(item, "version", json_object_new_int64(row->version)) ||
+        !dispatch_add_field(item, "op", json_object_new_string(row->op)) ||
+        !dispatch_add_field(item, "created_at", json_object_new_string(row->created_at))) {
+        json_object_put(item);
+        return NULL;
+    }
+    return item;
+}
+
+static size_t int64_digits(int64_t value) {
+    char buffer[32];
+    const int n = snprintf(buffer, sizeof(buffer), "%lld", (long long)value);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static AccountStatus fill_sync_page(struct json_object *page, struct json_object *data,
+                                    struct json_object *changes, int64_t cursor,
+                                    const PlaceChangeRow *rows, size_t count, size_t limit) {
+    size_t body_size;
+    if (json_object_to_json_string_length(page, JSON_C_TO_STRING_PLAIN, &body_size) == NULL) {
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    if (body_size > PLACE_PAGE_BODY_MAX) {
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
+    const size_t cursor_digits = int64_digits(cursor);
+    size_t emitted = 0;
+    int64_t last_seq = cursor;
+    while (emitted < count && emitted < limit) {
+        struct json_object *item = change_json(&rows[emitted]);
+        size_t item_size;
+        if (item == NULL ||
+            json_object_to_json_string_length(item, JSON_C_TO_STRING_PLAIN, &item_size) == NULL) {
+            json_object_put(item);
+            return ACCOUNT_INTERNAL_ERROR;
+        }
+        const size_t item_bytes = item_size + (emitted != 0 ? 1 : 0);
+        const size_t seq_digits = int64_digits(rows[emitted].seq);
+        const size_t cursor_delta = seq_digits > cursor_digits ? seq_digits - cursor_digits : 0;
+        if (body_size + item_bytes + cursor_delta > PLACE_PAGE_BODY_MAX) {
+            json_object_put(item);
+            break;
+        }
+        if (json_object_array_add(changes, item) != 0) {
+            json_object_put(item);
+            return ACCOUNT_INTERNAL_ERROR;
+        }
+        last_seq = rows[emitted].seq;
+        body_size += item_bytes;
+        ++emitted;
+    }
+    const bool has_more = emitted < count;
+    if (has_more && emitted == 0) {
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
+    if (emitted > 0 &&
+        !dispatch_add_field(data, "next_cursor", json_object_new_int64(last_seq))) {
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    if (has_more && !dispatch_add_field(data, "has_more", json_object_new_boolean(true))) {
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    return ACCOUNT_OK;
+}
+
+AccountStatus place_sync_response(struct json_object *id, int64_t cursor,
+                                  const PlaceChangeRow *rows, size_t count, size_t limit,
+                                  struct json_object **response) {
+    *response = NULL;
+    struct json_object *data = json_object_new_object();
+    if (data == NULL) {
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    struct json_object *changes = json_object_new_array();
+    if (!dispatch_add_field(data, "changes", changes) ||
+        !dispatch_add_field(data, "next_cursor", json_object_new_int64(cursor)) ||
+        !dispatch_add_field(data, "has_more", json_object_new_boolean(false))) {
+        json_object_put(data);
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    struct json_object *page = dispatch_success(id, data);
+    if (page == NULL) {
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    const AccountStatus status = fill_sync_page(
+        page, data, changes, cursor, rows, count, limit);
     if (status != ACCOUNT_OK) {
         json_object_put(page);
     } else {

@@ -493,13 +493,213 @@ static void test_update_delete_storage(void) {
     db_close(db);
 }
 
+static void test_sync_validation(void) {
+    int64_t cursor = -1;
+    int limit = 0;
+
+    struct json_object *payload = json_tokener_parse("{\"cursor\":0}");
+    assert(place_sync_request(payload, &cursor, &limit));
+    assert(cursor == 0 && limit == PLACE_DEFAULT_LIMIT);
+    json_object_put(payload);
+
+    payload = json_tokener_parse("{\"cursor\":42,\"limit\":50}");
+    assert(place_sync_request(payload, &cursor, &limit));
+    assert(cursor == 42 && limit == 50);
+    json_object_put(payload);
+
+    const char *bad_sync[] = {
+        "{}",
+        "{\"limit\":10}",
+        "{\"cursor\":-1}",
+        "{\"cursor\":\"0\"}",
+        "{\"cursor\":1.5}",
+        "{\"cursor\":true}",
+        "{\"cursor\":0,\"limit\":0}",
+        "{\"cursor\":0,\"limit\":51}",
+        "{\"cursor\":0,\"limit\":\"5\"}",
+        "{\"cursor\":0,\"owner_id\":2}",
+    };
+    for (size_t i = 0; i < sizeof(bad_sync) / sizeof(bad_sync[0]); ++i) {
+        payload = json_tokener_parse(bad_sync[i]);
+        assert(!place_sync_request(payload, &cursor, &limit));
+        json_object_put(payload);
+    }
+}
+
+static void test_sync_storage_and_budget(void) {
+    sqlite3 *db;
+    assert(db_open(":memory:", &db) == 0 && db_migrate(db, NULL) == DB_OK);
+    assert(db_exec(db,
+        "INSERT INTO users(id,username,password_salt,password_hash,kdf_iterations,created_at)"
+        " VALUES(1,'alice',X'00',X'00',600000,'2026-12-03T01:00:00Z'),"
+        " (2,'bob',X'00',X'00',600000,'2026-12-03T01:00:00Z');"
+        "INSERT INTO sessions(id,user_id,token_hash,created_at,expires_at)"
+        " VALUES(10,1,X'01','2026-12-03T01:00:00Z','2099-01-01T00:00:00Z'),"
+        " (20,2,X'02','2026-12-03T01:00:00Z','2099-01-01T00:00:00Z');") == DB_OK);
+
+    PlaceChangeRow rows[PLACE_MAX_LIMIT + 1];
+    size_t count = 99;
+    assert(place_sync(db, 0, 1, 0, 10, rows, &count) == ACCOUNT_AUTH_REQUIRED && count == 0);
+    assert(place_sync(db, 10, 1, 5, 10, rows, &count) == ACCOUNT_OK && count == 0);
+
+    struct json_object *req_id = json_object_new_string("s0");
+    struct json_object *response = NULL;
+    assert(place_sync_response(req_id, 5, rows, 0, 10, &response) == ACCOUNT_OK);
+    struct json_object *data = json_object_object_get(response, "data");
+    assert(json_object_array_length(json_object_object_get(data, "changes")) == 0);
+    assert(json_object_get_int64(json_object_object_get(data, "next_cursor")) == 5);
+    assert(!json_object_get_boolean(json_object_object_get(data, "has_more")));
+    json_object_put(response);
+
+    const AccountRequest alice_create = {
+        .connection_id = 1, .user_id = 1, .request_id = "sc", .request_id_size = 2,
+        .action = "PLACE.CREATE",
+    };
+    const AccountRequest alice_upd = {
+        .connection_id = 1, .user_id = 1, .request_id = "su", .request_id_size = 2,
+        .action = "PLACE.UPDATE",
+    };
+    const AccountRequest alice_del = {
+        .connection_id = 1, .user_id = 1, .request_id = "sd", .request_id_size = 2,
+        .action = "PLACE.DELETE",
+    };
+    const AccountRequest bob_create = {
+        .connection_id = 2, .user_id = 2, .request_id = "bc", .request_id_size = 2,
+        .action = "PLACE.CREATE",
+    };
+
+    PlaceRow p1 = {
+        .name = "P1", .name_size = 2, .address = "A1", .address_size = 2,
+        .category = "FOOD", .note = "", .note_size = 0, .version = 1,
+        .source_type = "OWN", .created_at = "t1", .updated_at = "t1",
+    };
+    strcpy(p1.id, FIRST);
+    assert(place_create(db, 10, &alice_create, &p1, "{\"id\":\"p1\"}", 11) == ACCOUNT_OK);
+
+    PlaceRow b1 = p1;
+    strcpy(b1.id, "a0000000-0000-4000-8000-000000000099");
+    assert(place_create(db, 20, &bob_create, &b1, "{\"id\":\"b1\"}", 11) == ACCOUNT_OK);
+
+    PlaceRow p2 = p1;
+    strcpy(p2.id, SECOND);
+    assert(place_create(db, 10, &alice_create, &p2, "{\"id\":\"p2\"}", 11) == ACCOUNT_OK);
+
+    PlacePatch patch = {.has_name = true, .name = "P1-v2", .name_size = 5};
+    bool allow = true;
+    int64_t current_version = 0;
+    int64_t deleted_version = 0;
+    assert(place_update(db, 10, &alice_upd, FIRST, 1, &patch, "t2",
+                        dummy_change_encoder, &allow, NULL, &current_version) == ACCOUNT_OK);
+    assert(place_delete(db, 10, &alice_del, SECOND, 1, "t3",
+                        &deleted_version, &current_version) == ACCOUNT_OK);
+    assert(deleted_version == 2);
+
+    // Trang 1 (limit=2): có lookahead nên has_more=true, next_cursor bằng seq phần tử thứ 2.
+    assert(place_sync(db, 10, 1, 0, 2, rows, &count) == ACCOUNT_OK && count == 3);
+    assert(strcmp(rows[0].place_id, FIRST) == 0 && strcmp(rows[0].op, "CREATE") == 0);
+    assert(strcmp(rows[1].place_id, SECOND) == 0 && strcmp(rows[1].op, "CREATE") == 0);
+    assert(place_sync_response(req_id, 0, rows, count, 2, &response) == ACCOUNT_OK);
+    data = json_object_object_get(response, "data");
+    struct json_object *changes = json_object_object_get(data, "changes");
+    assert(json_object_array_length(changes) == 2);
+    const int64_t c1 = json_object_get_int64(json_object_object_get(data, "next_cursor"));
+    assert(c1 == rows[1].seq && json_object_get_boolean(json_object_object_get(data, "has_more")));
+    json_object_put(response);
+    place_changes_free(rows, count);
+
+    // Trang 2 (cursor=c1, limit=2): nhận 2 dòng cuối (UPDATE, DELETE), hết dữ liệu.
+    assert(place_sync(db, 10, 1, c1, 2, rows, &count) == ACCOUNT_OK && count == 2);
+    assert(strcmp(rows[0].op, "UPDATE") == 0 && rows[0].version == 2);
+    assert(strcmp(rows[1].op, "DELETE") == 0 && rows[1].version == 2 && rows[1].payload_json == NULL);
+    assert(place_sync_response(req_id, c1, rows, count, 2, &response) == ACCOUNT_OK);
+    data = json_object_object_get(response, "data");
+    changes = json_object_object_get(data, "changes");
+    assert(json_object_array_length(changes) == 2);
+    assert(json_object_is_type(
+        json_object_object_get(json_object_array_get_idx(changes, 1), "place"), json_type_null));
+    const int64_t c2 = json_object_get_int64(json_object_object_get(data, "next_cursor"));
+    assert(c2 == rows[1].seq && !json_object_get_boolean(json_object_object_get(data, "has_more")));
+    json_object_put(response);
+    place_changes_free(rows, count);
+
+    assert(place_sync(db, 10, 1, c2, 2, rows, &count) == ACCOUNT_OK && count == 0);
+
+    // Kiểm tra trần byte 60 KiB khi các change_log có note dài.
+    PlaceRow row_tmpl = {
+        .name = "x", .name_size = 1, .address = "1", .address_size = 1,
+        .category = "FOOD", .source_type = "OWN", .version = 1, .note_size = PLACE_NOTE_MAX,
+        .created_at = "2026-12-03T01:00:00Z", .updated_at = "2026-12-03T01:00:00Z",
+    };
+    strcpy(row_tmpl.id, FIRST);
+    memset(row_tmpl.note, '\1', PLACE_NOTE_MAX);
+    struct json_object *place_resp = place_get_response(req_id, &row_tmpl);
+    size_t large_len = 0;
+    const char *large_place = json_object_to_json_string_length(
+        json_object_object_get(json_object_object_get(place_resp, "data"), "place"),
+        JSON_C_TO_STRING_PLAIN, &large_len);
+    assert(large_place != NULL);
+    PlaceChangeRow big_rows[6];
+    for (size_t i = 0; i < 6; ++i) {
+        big_rows[i] = (PlaceChangeRow){
+            .seq = (int64_t)(i + 1), .version = 1, .op = "CREATE",
+            .created_at = "2026-12-03T01:00:00Z",
+            .payload_json = (char *)large_place, .payload_size = (int)large_len,
+        };
+        assert(snprintf(big_rows[i].place_id, sizeof(big_rows[i].place_id),
+                        "a0000000-0000-4000-8000-%012zu", i) == PLACE_UUID_SIZE);
+    }
+    assert(place_sync_response(req_id, 0, big_rows, 6, 50, &response) == ACCOUNT_OK);
+    data = json_object_object_get(response, "data");
+    const size_t emitted = json_object_array_length(json_object_object_get(data, "changes"));
+    assert(emitted > 0 && emitted < 6 && encoded_size(response) <= PLACE_PAGE_BODY_MAX);
+    assert(json_object_get_int64(json_object_object_get(data, "next_cursor")) == (int64_t)emitted);
+    assert(json_object_get_boolean(json_object_object_get(data, "has_more")));
+    json_object_put(response);
+
+    char huge_id[PLACE_PAGE_BODY_MAX + 1];
+    memset(huge_id, 'q', sizeof(huge_id));
+    struct json_object *bad_id = json_object_new_string_len(huge_id, PLACE_PAGE_BODY_MAX - 100);
+    assert(place_sync_response(bad_id, 0, big_rows, 1, 50, &response) == ACCOUNT_INVALID_PAYLOAD &&
+           response == NULL);
+    json_object_put(bad_id);
+    bad_id = json_object_new_string_len(huge_id, PLACE_PAGE_BODY_MAX);
+    assert(place_sync_response(bad_id, 0, big_rows, 0, 50, &response) == ACCOUNT_INVALID_PAYLOAD &&
+           response == NULL);
+    json_object_put(bad_id);
+    json_object_put(place_resp);
+
+    // Kiểm tra từ chối payload_json hỏng trong change_log.
+    const PlaceChangeRow bad_rows[] = {
+        {.seq = 1, .version = 1, .place_id = "a0000000-0000-4000-8000-000000000001",
+         .op = "CREATE", .created_at = "t", .payload_json = "{bad", .payload_size = 4},
+        {.seq = 1, .version = 1, .place_id = "a0000000-0000-4000-8000-000000000001",
+         .op = "CREATE", .created_at = "t", .payload_json = "[1]", .payload_size = 3},
+        {.seq = 1, .version = 1, .place_id = "a0000000-0000-4000-8000-000000000001",
+         .op = "CREATE", .created_at = "t", .payload_json = NULL, .payload_size = 0},
+        {.seq = 1, .version = 1, .place_id = "a0000000-0000-4000-8000-000000000001",
+         .op = "DELETE", .created_at = "t", .payload_json = "{}", .payload_size = 2},
+    };
+    for (size_t i = 0; i < sizeof(bad_rows) / sizeof(bad_rows[0]); ++i) {
+        assert(place_sync_response(req_id, 0, &bad_rows[i], 1, 10, &response) == ACCOUNT_INTERNAL_ERROR &&
+               response == NULL);
+    }
+    json_object_put(req_id);
+    db_close(db);
+
+    assert(db_open(":memory:", &db) == 0);
+    assert(place_select_changes(db, 1, 0, 10, rows, &count) == DB_ERROR && count == 0);
+    db_close(db);
+}
+
 int main(void) {
     test_validation();
     test_create_validation();
     test_update_delete_validation();
+    test_sync_validation();
     test_scope_and_order();
     test_create_storage();
     test_update_delete_storage();
+    test_sync_storage_and_budget();
     test_page_budget();
     return 0;
 }

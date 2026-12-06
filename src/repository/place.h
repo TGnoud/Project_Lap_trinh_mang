@@ -55,6 +55,16 @@ typedef struct {
     int note_size;
 } PlacePatch;
 
+typedef struct {
+    int64_t seq;
+    int64_t version;
+    char place_id[PLACE_UUID_SIZE + 1];
+    char op[8];
+    char created_at[40];
+    char *payload_json;
+    int payload_size;
+} PlaceChangeRow;
+
 /* rows must have space for filter->limit + 1 entries, including one lookahead. */
 DbStatus place_select_page(sqlite3 *db, int64_t owner, const PlaceFilter *filter,
                            PlaceRow *rows, size_t *count);
@@ -67,5 +77,9 @@ DbStatus place_mark_deleted(sqlite3 *db, int64_t owner, const char *id, int64_t 
 DbStatus place_insert_change(sqlite3 *db, int64_t owner, const char *place_id, int64_t version,
                              const char *op, const char *payload_json, int payload_size,
                              const char *utc);
+/* rows must have space for limit + 1 entries, including one lookahead. */
+DbStatus place_select_changes(sqlite3 *db, int64_t owner, int64_t cursor, int limit,
+                              PlaceChangeRow *rows, size_t *count);
+void place_changes_free(PlaceChangeRow *rows, size_t count);
 
 #endif

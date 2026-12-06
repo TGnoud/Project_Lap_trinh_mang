@@ -185,4 +185,8 @@ if(BUILD_TESTING)
     add_test(NAME place.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/place_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(place.tcp PROPERTIES LABELS w2 TIMEOUT 30)
+
+    add_test(NAME sync.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/sync_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(sync.tcp PROPERTIES LABELS w2 TIMEOUT 30)
 endif()
