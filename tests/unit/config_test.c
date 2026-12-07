@@ -20,6 +20,7 @@ static void test_defaults(void) {
     assert(strcmp(config.host, "127.0.0.1") == 0);
     assert(config.port == 9000);
     assert(config.db_path[0] == '\0');
+    assert(!config.interactive && config.sync_interval_ms == CONFIG_DEFAULT_SYNC_MS);
 }
 
 static void test_overrides(void) {
@@ -32,10 +33,10 @@ static void test_overrides(void) {
     assert(strcmp(config.db_path, "test data/places.db") == 0);
     assert(config.check_config);
 
-    char *client_args[] = {"place_cli", "--port", "65535", "--help"};
+    char *client_args[] = {"place_cli", "--port", "65535", "--interactive", "--sync-ms", "250", "--help"};
     assert(parse_config(APP_CLIENT, ARG_COUNT(client_args), client_args, &config) == 0);
     assert(config.port == 65535);
-    assert(config.help);
+    assert(config.interactive && config.sync_interval_ms == 250 && config.help);
 }
 
 static void test_invalid_ports(void) {
@@ -56,12 +57,22 @@ static void test_invalid_options(void) {
     char *next_option[] = {"places", "--db", "--check-config"};
     char *unknown[] = {"places", "--unknown"};
     char *client_db[] = {"place_cli", "--db", "other.db"};
+    char *server_interactive[] = {"place_server", "--interactive"};
+    char *server_sync[] = {"place_server", "--sync-ms", "500"};
+    char *low_sync[] = {"place_cli", "--sync-ms", "50"};
+    char *high_sync[] = {"place_cli", "--sync-ms", "90000"};
+    char *bad_sync[] = {"place_cli", "--sync-ms", "abc"};
     Config config;
     assert(parse_config(APP_SERVER, ARG_COUNT(missing), missing, &config) == 2);
     assert(parse_config(APP_SERVER, ARG_COUNT(empty), empty, &config) == 2);
     assert(parse_config(APP_SERVER, ARG_COUNT(next_option), next_option, &config) == 2);
     assert(parse_config(APP_SERVER, ARG_COUNT(unknown), unknown, &config) == 2);
     assert(parse_config(APP_CLIENT, ARG_COUNT(client_db), client_db, &config) == 2);
+    assert(parse_config(APP_SERVER, ARG_COUNT(server_interactive), server_interactive, &config) == 2);
+    assert(parse_config(APP_SERVER, ARG_COUNT(server_sync), server_sync, &config) == 2);
+    assert(parse_config(APP_CLIENT, ARG_COUNT(low_sync), low_sync, &config) == 2);
+    assert(parse_config(APP_CLIENT, ARG_COUNT(high_sync), high_sync, &config) == 2);
+    assert(parse_config(APP_CLIENT, ARG_COUNT(bad_sync), bad_sync, &config) == 2);
 }
 
 int main(void) {

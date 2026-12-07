@@ -61,6 +61,8 @@ int open_listener(const char *host, uint16_t port) {
         perror("socket");
         return -1;
     }
+    const int reuse = 1;
+    (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     if (bind(listener, (const struct sockaddr *)&address, sizeof(address)) == -1) {
         perror("bind");
         close(listener);

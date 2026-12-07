@@ -72,8 +72,15 @@ target_link_libraries(place_account PUBLIC place_repository place_transport plac
 add_executable(place_server src/server/main.c)
 target_link_libraries(place_server PRIVATE place_config place_account)
 
+add_library(place_client STATIC
+    src/client/cache.c
+    src/client/protocol.c
+    src/client/session.c)
+target_include_directories(place_client PUBLIC src)
+target_link_libraries(place_client PUBLIC place_transport json-c::json-c OpenSSL::Crypto)
+
 add_executable(place_cli src/client/main.c)
-target_link_libraries(place_cli PRIVATE place_config place_transport json-c::json-c)
+target_link_libraries(place_cli PRIVATE place_config place_client)
 
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -189,4 +196,15 @@ if(BUILD_TESTING)
     add_test(NAME sync.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/sync_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(sync.tcp PROPERTIES LABELS w2 TIMEOUT 30)
+
+    add_executable(place_cli_test tests/unit/cli_test.c)
+    target_link_libraries(place_cli_test PRIVATE place_client)
+    target_link_options(place_cli_test PRIVATE -Wl,--wrap=RAND_bytes)
+    add_test(NAME cli.unit COMMAND place_cli_test)
+    set_tests_properties(cli.unit PROPERTIES LABELS "w2;unit" TIMEOUT 15)
+
+    add_test(NAME cli.e2e COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/e2e_cli_cases.py"
+        "$<TARGET_FILE:place_server>" "$<TARGET_FILE:place_cli>")
+    set_tests_properties(cli.e2e PROPERTIES LABELS w2 TIMEOUT 60)
 endif()

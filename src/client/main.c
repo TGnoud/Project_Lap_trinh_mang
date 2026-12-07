@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "client/session.h"
 #include "config.h"
 #include "transport/frame_io.h"
 #include "transport/tcp.h"
@@ -128,6 +129,18 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     printf("Connected to %s:%u\n", config.host, (unsigned)config.port);
+    fflush(stdout);
+    if (config.interactive) {
+        ClientSession session;
+        client_session_init(&session, config.host, config.port, STDIN_FILENO,
+                            stdout, stderr, config.sync_interval_ms);
+        int result = 1;
+        if (client_session_attach_fd(&session, client)) {
+            result = client_session_run(&session);
+        }
+        client_session_destroy(&session);
+        return result;
+    }
     const int result = ping_server(client);
     close(client);
     return result;
