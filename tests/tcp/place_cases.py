@@ -62,7 +62,7 @@ def request(sock, request_id, command, payload):
     response = json.loads(raw)
     assert response["v"] == 1 and response["type"] == "response"
     assert response["request_id"] == request_id
-    if command in ("PLACE.LIST", "SYNC.PULL", "FRIEND.REQUESTS") and response["ok"]:
+    if command in ("PLACE.LIST", "SYNC.PULL", "FRIEND.REQUESTS", "FRIEND.LIST") and response["ok"]:
         assert len(raw) <= PAGE_CAP
     return response
 

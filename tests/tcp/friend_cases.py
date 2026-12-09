@@ -21,6 +21,20 @@ def list_requests(sock, key, direction, **filters):
     return request(sock, key, "FRIEND.REQUESTS", payload)
 
 
+def respond_request(sock, key, request_id, decision):
+    return request(sock, key, "FRIEND.RESPOND", {
+        "friend_request_id": request_id, "decision": decision,
+    })
+
+
+def remove_friend(sock, key, friend_user_id):
+    return request(sock, key, "FRIEND.REMOVE", {"friend_user_id": friend_user_id})
+
+
+def list_friends(sock, key, **filters):
+    return request(sock, key, "FRIEND.LIST", filters)
+
+
 def check_requests_flow(alice, bob, carol, dave, extra_users, anon, a, b, c, d, db):
     check_error(send_request(anon, "fr-anon", "alice"), "AUTH_REQUIRED")
     check_error(list_requests(anon, "frs-anon", "INCOMING"), "AUTH_REQUIRED")
@@ -123,6 +137,100 @@ def check_requests_flow(alice, bob, carol, dave, extra_users, anon, a, b, c, d, 
     return req_ab, req_cb, expected_ids
 
 
+def check_respond_remove_list(alice, bob, carol, dave, extra_users, anon, a, b, c, d,
+                              req_ab, req_cb, dave_ids, db):
+    check_error(respond_request(anon, "resp-anon", req_ab["id"], "ACCEPT"), "AUTH_REQUIRED")
+    check_error(remove_friend(anon, "rem-anon", a["user_id"]), "AUTH_REQUIRED")
+    check_error(list_friends(anon, "flist-anon"), "AUTH_REQUIRED")
+
+    for idx, payload in enumerate((
+        {},
+        {"friend_request_id": 0, "decision": "ACCEPT"},
+        {"friend_request_id": req_ab["id"], "decision": "MAYBE"},
+        {"friend_request_id": req_ab["id"], "decision": "ACCEPT", "extra": 1},
+    )):
+        check_error(request(bob, f"resp-bad-{idx}", "FRIEND.RESPOND", payload), "VALIDATION_ERROR")
+
+    for idx, payload in enumerate((
+        {},
+        {"friend_user_id": 0},
+        {"friend_user_id": str(b["user_id"])},
+        {"friend_user_id": b["user_id"], "extra": 1},
+    )):
+        check_error(request(alice, f"rem-bad-{idx}", "FRIEND.REMOVE", payload), "VALIDATION_ERROR")
+
+    for idx, payload in enumerate((
+        {"after_id": 0},
+        {"limit": 0},
+        {"limit": 51},
+        {"user_id": a["user_id"]},
+    )):
+        check_error(request(alice, f"flist-bad-{idx}", "FRIEND.LIST", payload), "VALIDATION_ERROR")
+
+    # FR-02: Chỉ recipient được quyết định ACCEPT/REJECT.
+    check_error(respond_request(alice, "resp-sender", req_ab["id"], "ACCEPT"), "NOT_FOUND")
+    check_error(respond_request(carol, "resp-other", req_ab["id"], "ACCEPT"), "NOT_FOUND")
+
+    rejected = respond_request(bob, "resp-reject", req_cb["id"], "REJECT")
+    assert rejected["ok"] is True
+    rej_req = rejected["data"]["request"]
+    assert rej_req["status"] == "REJECTED" and rej_req["responded_at"] is not None
+    check_error(respond_request(bob, "resp-reject-again", req_cb["id"], "ACCEPT"), "INVALID_TRANSITION")
+    assert list_friends(bob, "bob-no-carol")["data"]["items"] == []
+
+    accepted = respond_request(bob, "resp-accept", req_ab["id"], "ACCEPT")
+    assert accepted["ok"] is True
+    acc_req = accepted["data"]["request"]
+    assert acc_req["status"] == "ACCEPTED" and acc_req["responded_at"] is not None
+    check_error(respond_request(bob, "resp-accept-again", req_ab["id"], "REJECT"), "INVALID_TRANSITION")
+    check_error(send_request(alice, "fr-after-accept", "bob"), "ALREADY_FRIENDS")
+
+    # FR-04: Bạn bè đối xứng hai phía và phân trang theo user_id.
+    alice_friends = list_friends(alice, "alice-friends")["data"]["items"]
+    bob_friends = list_friends(bob, "bob-friends")["data"]["items"]
+    assert [f["user_id"] for f in alice_friends] == sorted([b["user_id"], c["user_id"]])
+    assert [f["user_id"] for f in bob_friends] == [a["user_id"]]
+
+    for rid in dave_ids:
+        assert respond_request(dave, f"dave-acc-{rid}", rid, "ACCEPT")["ok"] is True
+    expected_dave_friends = sorted(
+        [a["user_id"], b["user_id"], c["user_id"]] + [u["user_id"] for _, u in extra_users]
+    )
+    fp1 = list_friends(dave, "dave-fp1", limit=2)["data"]
+    assert [x["user_id"] for x in fp1["items"]] == expected_dave_friends[:2]
+    assert fp1["next_cursor"] == expected_dave_friends[1]
+    fp2 = list_friends(dave, "dave-fp2", after_id=fp1["next_cursor"], limit=2)["data"]
+    assert [x["user_id"] for x in fp2["items"]] == expected_dave_friends[2:4]
+    fp3 = list_friends(dave, "dave-fp3", after_id=fp2["next_cursor"], limit=2)["data"]
+    assert [x["user_id"] for x in fp3["items"]] == expected_dave_friends[4:]
+    assert fp3["next_cursor"] is None
+    check_error(request(dave, "q" * 61350, "FRIEND.LIST", {}), "VALIDATION_ERROR")
+
+    # FR-03: Hủy kết bạn cập nhật cả hai phía và cho phép gửi lại lời mời mới.
+    check_error(remove_friend(bob, "rem-not-friends", c["user_id"]), "NOT_FRIENDS")
+    check_error(remove_friend(alice, "rem-self", a["user_id"]), "NOT_FRIENDS")
+    removed = remove_friend(alice, "rem-ab", b["user_id"])
+    assert removed["ok"] is True and removed["data"] == {
+        "friend_user_id": b["user_id"], "removed": True,
+    }
+    check_error(remove_friend(bob, "rem-ab-again", a["user_id"]), "NOT_FRIENDS")
+    assert [f["user_id"] for f in list_friends(alice, "alice-after-rem")["data"]["items"]] == sorted(
+        [c["user_id"], d["user_id"]]
+    )
+    assert [f["user_id"] for f in list_friends(bob, "bob-after-rem")["data"]["items"]] == [d["user_id"]]
+
+    re_invite = send_request(bob, "fr-after-unfriend", "alice")
+    assert re_invite["ok"] is True
+    new_req_id = re_invite["data"]["request"]["id"]
+
+    db.execute("BEGIN IMMEDIATE")
+    check_error(respond_request(alice, "resp-busy", new_req_id, "ACCEPT"), "DB_BUSY")
+    check_error(remove_friend(bob, "rem-busy", d["user_id"]), "DB_BUSY")
+    check_error(list_friends(bob, "flist-busy"), "DB_BUSY")
+    db.rollback()
+    return new_req_id
+
+
 def run(server_path, db_path):
     with running_server(server_path, error="Account audit write failed", db_path=db_path) as (port, _):
         with connect(port) as alice, connect(port) as bob, connect(port) as carol, \
@@ -132,12 +240,16 @@ def run(server_path, db_path):
             b = user(bob, "bob")
             c = user(carol, "carol")
             d = user(dave, "dave")
-            user(eve1, "eve1")
-            user(eve2, "eve2")
+            e1 = user(eve1, "eve1")
+            e2 = user(eve2, "eve2")
 
             req_ab, req_cb, dave_ids = check_requests_flow(
                 alice, bob, carol, dave, [(eve1, "eve1"), (eve2, "eve2")],
                 anon, a, b, c, d, db,
+            )
+            new_req_id = check_respond_remove_list(
+                alice, bob, carol, dave, [(eve1, e1), (eve2, e2)],
+                anon, a, b, c, d, req_ab, req_cb, dave_ids, db,
             )
 
             db.execute("UPDATE sessions SET expires_at='2000-01-01T00:00:00Z' WHERE token_hash=?",
@@ -147,6 +259,9 @@ def run(server_path, db_path):
             db.commit()
             check_error(send_request(alice, "fr-expired", "eve1"), "SESSION_EXPIRED")
             check_error(list_requests(bob, "frs-revoked", "INCOMING"), "SESSION_REVOKED")
+            check_error(respond_request(alice, "resp-expired", new_req_id, "ACCEPT"), "SESSION_EXPIRED")
+            check_error(remove_friend(bob, "rem-revoked", d["user_id"]), "SESSION_REVOKED")
+            check_error(list_friends(bob, "flist-revoked"), "SESSION_REVOKED")
 
             audit = db.execute("SELECT request_id,user_id,action,result_code FROM activity_log").fetchall()
             assert ("fr-anon", None, "FRIEND.REQUEST", "AUTH_REQUIRED") in audit
@@ -156,19 +271,27 @@ def run(server_path, db_path):
             assert ("fr-cross", b["user_id"], "FRIEND.REQUEST", "REQUEST_PENDING") in audit
             assert ("fr-friends", a["user_id"], "FRIEND.REQUEST", "ALREADY_FRIENDS") in audit
             assert ("frs-b-in", b["user_id"], "FRIEND.REQUESTS", "OK") in audit
+            assert ("resp-accept", b["user_id"], "FRIEND.RESPOND", "OK") in audit
+            assert ("resp-accept-again", b["user_id"], "FRIEND.RESPOND", "INVALID_TRANSITION") in audit
+            assert ("rem-ab", a["user_id"], "FRIEND.REMOVE", "OK") in audit
+            assert ("rem-ab-again", b["user_id"], "FRIEND.REMOVE", "NOT_FRIENDS") in audit
+            assert ("alice-friends", a["user_id"], "FRIEND.LIST", "OK") in audit
             assert ("fr-expired", a["user_id"], "FRIEND.REQUEST", "SESSION_EXPIRED") in audit
             assert ("frs-revoked", b["user_id"], "FRIEND.REQUESTS", "SESSION_REVOKED") in audit
 
     # Bền vững sau restart server.
     with running_server(server_path, db_path=db_path) as (port, _):
-        with connect(port) as bob, connect(port) as dave:
+        with connect(port) as alice, connect(port) as bob, connect(port) as dave:
+            check_login(login(alice, "alice-restart", "alice"), a["user_id"])
             check_login(login(bob, "bob-restart", "bob"), b["user_id"])
             check_login(login(dave, "dave-restart", "dave"), d["user_id"])
 
-            bob_persisted = list_requests(bob, "bob-after-restart", "INCOMING")["data"]
-            assert [item["id"] for item in bob_persisted["items"]] == [req_ab["id"], req_cb["id"]]
-            dave_persisted = list_requests(dave, "dave-after-restart", "INCOMING")["data"]
-            assert [item["id"] for item in dave_persisted["items"]] == dave_ids
+            alice_in = list_requests(alice, "alice-after-restart", "INCOMING")["data"]
+            assert [item["id"] for item in alice_in["items"]] == [new_req_id]
+            bob_persisted = list_friends(bob, "bob-friends-restart")["data"]
+            assert [item["user_id"] for item in bob_persisted["items"]] == [d["user_id"]]
+            dave_persisted = list_friends(dave, "dave-friends-restart")["data"]
+            assert len(dave_persisted["items"]) == 5
 
 
 if __name__ == "__main__":

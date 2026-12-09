@@ -19,6 +19,27 @@ static const char *string_value(struct json_object *value, int *out_len) {
     return text;
 }
 
+static bool positive_id(struct json_object *value, int64_t *out) {
+    if (!json_object_is_type(value, json_type_int)) {
+        return false;
+    }
+    const int64_t parsed = json_object_get_int64(value);
+    if (parsed < 1) {
+        return false;
+    }
+    *out = parsed;
+    return true;
+}
+
+static bool limit_value(struct json_object *value, int *limit) {
+    const int64_t parsed = json_object_get_int64(value);
+    if (!json_object_is_type(value, json_type_int) || parsed < 1 || parsed > FRIEND_MAX_LIMIT) {
+        return false;
+    }
+    *limit = (int)parsed;
+    return true;
+}
+
 bool friend_request_parse(struct json_object *payload, char username[ACCOUNT_USERNAME_MAX + 1]) {
     if (json_object_object_length(payload) != 1) {
         return false;
@@ -52,23 +73,63 @@ bool friend_requests_parse(struct json_object *payload, FriendDirection *directi
             }
             has_direction = true;
         } else if (strcmp(key, "after_id") == 0) {
-            const int64_t parsed = json_object_get_int64(value);
-            if (!json_object_is_type(value, json_type_int) || parsed < 1) {
+            if (!positive_id(value, after_id)) {
                 return false;
             }
-            *after_id = parsed;
         } else if (strcmp(key, "limit") == 0) {
-            const int64_t parsed = json_object_get_int64(value);
-            if (!json_object_is_type(value, json_type_int) || parsed < 1 ||
-                parsed > FRIEND_MAX_LIMIT) {
+            if (!limit_value(value, limit)) {
                 return false;
             }
-            *limit = (int)parsed;
         } else {
             return false;
         }
     }
     return has_direction;
+}
+
+bool friend_respond_parse(struct json_object *payload, int64_t *friend_request_id,
+                          FriendDecision *decision) {
+    if (json_object_object_length(payload) != 2 ||
+        !positive_id(json_object_object_get(payload, "friend_request_id"), friend_request_id)) {
+        return false;
+    }
+    const char *text = string_value(json_object_object_get(payload, "decision"), NULL);
+    if (text == NULL) {
+        return false;
+    }
+    if (strcmp(text, "ACCEPT") == 0) {
+        *decision = FRIEND_DECISION_ACCEPT;
+        return true;
+    }
+    if (strcmp(text, "REJECT") == 0) {
+        *decision = FRIEND_DECISION_REJECT;
+        return true;
+    }
+    return false;
+}
+
+bool friend_remove_parse(struct json_object *payload, int64_t *friend_user_id) {
+    return json_object_object_length(payload) == 1 &&
+           positive_id(json_object_object_get(payload, "friend_user_id"), friend_user_id);
+}
+
+bool friend_list_parse(struct json_object *payload, int64_t *after_id, int *limit) {
+    *after_id = 0;
+    *limit = FRIEND_DEFAULT_LIMIT;
+    json_object_object_foreach(payload, key, value) {
+        if (strcmp(key, "after_id") == 0) {
+            if (!positive_id(value, after_id)) {
+                return false;
+            }
+        } else if (strcmp(key, "limit") == 0) {
+            if (!limit_value(value, limit)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 static struct json_object *friend_request_json(const FriendRequestRow *row) {
@@ -103,15 +164,52 @@ struct json_object *friend_request_response(struct json_object *id, const Friend
     return dispatch_success(id, data);
 }
 
+struct json_object *friend_remove_response(struct json_object *id, int64_t friend_user_id) {
+    struct json_object *data = json_object_new_object();
+    if (data == NULL ||
+        !dispatch_add_field(data, "friend_user_id", json_object_new_int64(friend_user_id)) ||
+        !dispatch_add_field(data, "removed", json_object_new_boolean(true))) {
+        json_object_put(data);
+        return NULL;
+    }
+    return dispatch_success(id, data);
+}
+
+static struct json_object *friend_json(const FriendRow *row) {
+    struct json_object *item = json_object_new_object();
+    if (item == NULL ||
+        !dispatch_add_field(item, "user_id", json_object_new_int64(row->user_id)) ||
+        !dispatch_add_field(item, "username", json_object_new_string(row->username)) ||
+        !dispatch_add_field(item, "created_at", json_object_new_string(row->created_at))) {
+        json_object_put(item);
+        return NULL;
+    }
+    return item;
+}
+
+typedef struct json_object *(*FriendItemEncoder)(const void *row, int64_t *cursor_id);
+
+static struct json_object *encode_request_item(const void *row, int64_t *cursor_id) {
+    const FriendRequestRow *req = row;
+    *cursor_id = req->id;
+    return friend_request_json(req);
+}
+
+static struct json_object *encode_friend_item(const void *row, int64_t *cursor_id) {
+    const FriendRow *friend_row = row;
+    *cursor_id = friend_row->user_id;
+    return friend_json(friend_row);
+}
+
 static size_t int64_digits(int64_t value) {
     char buffer[32];
     const int n = snprintf(buffer, sizeof(buffer), "%lld", (long long)value);
     return n > 0 ? (size_t)n : 0;
 }
 
-static AccountStatus fill_requests_page(struct json_object *page, struct json_object *data,
-                                        struct json_object *items, const FriendRequestRow *rows,
-                                        size_t count, size_t limit) {
+static AccountStatus fill_friend_page(struct json_object *page, struct json_object *data,
+                                      struct json_object *items, const void *rows, size_t stride,
+                                      size_t count, size_t limit, FriendItemEncoder encode_item) {
     size_t body_size;
     if (json_object_to_json_string_length(page, JSON_C_TO_STRING_PLAIN, &body_size) == NULL) {
         return ACCOUNT_INTERNAL_ERROR;
@@ -119,10 +217,12 @@ static AccountStatus fill_requests_page(struct json_object *page, struct json_ob
     if (body_size > FRIEND_PAGE_BODY_MAX) {
         return ACCOUNT_INVALID_PAYLOAD;
     }
+    const char *cursor = rows;
     size_t emitted = 0;
     int64_t last_id = 0;
     while (emitted < count && emitted < limit) {
-        struct json_object *item = friend_request_json(&rows[emitted]);
+        int64_t item_cursor = 0;
+        struct json_object *item = encode_item(cursor + emitted * stride, &item_cursor);
         size_t item_size;
         if (item == NULL ||
             json_object_to_json_string_length(item, JSON_C_TO_STRING_PLAIN, &item_size) == NULL) {
@@ -131,7 +231,7 @@ static AccountStatus fill_requests_page(struct json_object *page, struct json_ob
         }
         const size_t item_bytes = item_size + (emitted != 0 ? 1 : 0);
         // Body ban đầu có next_cursor:null (4 byte). Nếu còn mục sau, thay null bằng số chữ số của ID.
-        const size_t id_bytes = int64_digits(rows[emitted].id);
+        const size_t id_bytes = int64_digits(item_cursor);
         const size_t cursor_bytes =
             emitted + 1 < count && id_bytes > sizeof("null") - 1
                 ? id_bytes - (sizeof("null") - 1) : 0;
@@ -143,7 +243,7 @@ static AccountStatus fill_requests_page(struct json_object *page, struct json_ob
             json_object_put(item);
             return ACCOUNT_INTERNAL_ERROR;
         }
-        last_id = rows[emitted].id;
+        last_id = item_cursor;
         body_size += item_bytes;
         ++emitted;
     }
@@ -158,8 +258,8 @@ static AccountStatus fill_requests_page(struct json_object *page, struct json_ob
     return ACCOUNT_OK;
 }
 
-AccountStatus friend_requests_response(struct json_object *id, const FriendRequestRow *rows,
-                                       size_t count, size_t limit,
+static AccountStatus build_friend_page(struct json_object *id, const void *rows, size_t stride,
+                                       size_t count, size_t limit, FriendItemEncoder encode_item,
                                        struct json_object **response) {
     *response = NULL;
     struct json_object *data = json_object_new_object();
@@ -176,11 +276,26 @@ AccountStatus friend_requests_response(struct json_object *id, const FriendReque
     if (page == NULL) {
         return ACCOUNT_INTERNAL_ERROR;
     }
-    const AccountStatus status = fill_requests_page(page, data, items, rows, count, limit);
+    const AccountStatus status = fill_friend_page(
+        page, data, items, rows, stride, count, limit, encode_item);
     if (status != ACCOUNT_OK) {
         json_object_put(page);
     } else {
         *response = page;
     }
     return status;
+}
+
+AccountStatus friend_requests_response(struct json_object *id, const FriendRequestRow *rows,
+                                       size_t count, size_t limit,
+                                       struct json_object **response) {
+    return build_friend_page(id, rows, sizeof(rows[0]), count, limit,
+                             encode_request_item, response);
+}
+
+AccountStatus friend_list_response(struct json_object *id, const FriendRow *rows,
+                                   size_t count, size_t limit,
+                                   struct json_object **response) {
+    return build_friend_page(id, rows, sizeof(rows[0]), count, limit,
+                             encode_friend_item, response);
 }

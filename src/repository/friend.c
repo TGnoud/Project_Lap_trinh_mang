@@ -57,6 +57,13 @@ DbStatus friend_exists(sqlite3 *db, int64_t user_low, int64_t user_high, bool *e
     return db_map_error(rc);
 }
 
+static DbStatus finish_exact_write(sqlite3 *db, int step) {
+    if (step == SQLITE_DONE) {
+        return sqlite3_changes(db) == 1 ? DB_OK : DB_CONSTRAINT;
+    }
+    return db_map_error(step) == DB_BUSY ? DB_BUSY : DB_ERROR;
+}
+
 DbStatus friend_insert_request(sqlite3 *db, int64_t sender_id, int64_t recipient_id,
                                int64_t user_low, int64_t user_high, const char *utc,
                                int64_t *request_id) {
@@ -77,17 +84,91 @@ DbStatus friend_insert_request(sqlite3 *db, int64_t sender_id, int64_t recipient
         sqlite3_bind_int64(stmt, 3, user_low) == SQLITE_OK &&
         sqlite3_bind_int64(stmt, 4, user_high) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 5, utc, -1, SQLITE_STATIC) == SQLITE_OK) {
-        const int step = sqlite3_step(stmt);
-        if (step == SQLITE_DONE) {
-            if (sqlite3_changes(db) == 1) {
-                *request_id = sqlite3_last_insert_rowid(db);
-                status = DB_OK;
-            } else {
-                status = DB_CONSTRAINT;
-            }
-        } else if (db_map_error(step) == DB_BUSY) {
-            status = DB_BUSY;
+        status = finish_exact_write(db, sqlite3_step(stmt));
+        if (status == DB_OK) {
+            *request_id = sqlite3_last_insert_rowid(db);
         }
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus friend_find_request_for_recipient(sqlite3 *db, int64_t request_id, int64_t recipient_id,
+                                           FriendRequestRow *row, bool *found) {
+    static const char sql[] = FRIEND_REQUEST_SELECT "fr.id=?1 AND fr.recipient_id=?2;";
+    sqlite3_stmt *stmt = NULL;
+    *found = false;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    int rc = sqlite3_bind_int64(stmt, 1, request_id);
+    if (rc == SQLITE_OK && (rc = sqlite3_bind_int64(stmt, 2, recipient_id)) == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            if (read_request_row(stmt, row)) {
+                *found = true;
+            } else {
+                rc = SQLITE_ERROR;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}
+
+DbStatus friend_update_request_status(sqlite3 *db, int64_t request_id, int64_t recipient_id,
+                                      const char *status, const char *utc) {
+    static const char sql[] =
+        "UPDATE friend_requests SET status=?1,responded_at=?2"
+        " WHERE id=?3 AND recipient_id=?4 AND status='PENDING';";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus out = DB_ERROR;
+    if (sqlite3_bind_text(stmt, 1, status, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, utc, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 3, request_id) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 4, recipient_id) == SQLITE_OK) {
+        out = finish_exact_write(db, sqlite3_step(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+DbStatus friend_insert_friendship(sqlite3 *db, int64_t user_low, int64_t user_high,
+                                  const char *utc) {
+    static const char sql[] =
+        "INSERT INTO friendships(user_low,user_high,created_at) VALUES(?1,?2,?3)"
+        " ON CONFLICT(user_low,user_high) DO NOTHING;";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_int64(stmt, 1, user_low) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, user_high) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, utc, -1, SQLITE_STATIC) == SQLITE_OK) {
+        status = finish_exact_write(db, sqlite3_step(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus friend_delete_friendship(sqlite3 *db, int64_t user_low, int64_t user_high) {
+    static const char sql[] = "DELETE FROM friendships WHERE user_low=?1 AND user_high=?2;";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_int64(stmt, 1, user_low) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, user_high) == SQLITE_OK) {
+        status = finish_exact_write(db, sqlite3_step(stmt));
     }
     sqlite3_finalize(stmt);
     return status;
@@ -110,6 +191,45 @@ DbStatus friend_select_requests(sqlite3 *db, int64_t user_id, FriendDirection di
         (rc = sqlite3_bind_int(stmt, 3, limit + 1)) == SQLITE_OK) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             if (!read_request_row(stmt, &rows[*count])) {
+                *count = 0;
+                sqlite3_finalize(stmt);
+                return DB_ERROR;
+            }
+            ++*count;
+        }
+        const DbStatus status = db_map_error(rc);
+        if (status != DB_OK) {
+            *count = 0;
+        }
+        sqlite3_finalize(stmt);
+        return status;
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}
+
+DbStatus friend_select_list(sqlite3 *db, int64_t user_id, int64_t after_id, int limit,
+                            FriendRow *rows, size_t *count) {
+    // Hợp hai nhánh user_low/user_high tách rời nhau (vì user_low < user_high) để tận dụng cả hai index.
+    static const char sql[] =
+        "SELECT f.friend_id,u.username,f.created_at FROM ("
+        " SELECT user_high AS friend_id,created_at FROM friendships WHERE user_low=?1 AND user_high>?2"
+        " UNION ALL"
+        " SELECT user_low AS friend_id,created_at FROM friendships WHERE user_high=?1 AND user_low>?2"
+        ") f JOIN users u ON u.id=f.friend_id ORDER BY f.friend_id ASC LIMIT ?3;";
+    sqlite3_stmt *stmt = NULL;
+    *count = 0;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 1, user_id)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 2, after_id)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int(stmt, 3, limit + 1)) == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            FriendRow *row = &rows[*count];
+            *row = (FriendRow){.user_id = sqlite3_column_int64(stmt, 0)};
+            if (row->user_id <= 0 ||
+                !read_text(stmt, 1, row->username, sizeof(row->username)) ||
+                !read_text(stmt, 2, row->created_at, sizeof(row->created_at))) {
                 *count = 0;
                 sqlite3_finalize(stmt);
                 return DB_ERROR;
