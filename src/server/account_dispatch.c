@@ -1,6 +1,7 @@
 #include "server/account_dispatch.h"
 
 #include "protocol/dispatcher.h"
+#include "protocol/friend.h"
 #include "protocol/place.h"
 #include "service/account.h"
 #include "service/session.h"
@@ -17,11 +18,17 @@ static bool place_command(RequestCommand command) {
            command == COMMAND_PLACE_DELETE || command == COMMAND_SYNC_PULL;
 }
 
+static bool friend_command(RequestCommand command) {
+    return command == COMMAND_FRIEND_REQUEST || command == COMMAND_FRIEND_REQUESTS;
+}
+
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
                             int64_t now, void *context) {
     DispatchRequest request = dispatch_request(body, body_size);
     if (request.command != COMMAND_LOCAL) {
-        const PollRoute route = request.command == COMMAND_ME || place_command(request.command)
+        const PollRoute route = request.command == COMMAND_ME ||
+                                place_command(request.command) ||
+                                friend_command(request.command)
                               ? POLL_ROUTE_BUSINESS : POLL_ROUTE_AUTH;
         if (poll_submit_request(context, client, route, body, body_size, now)) {
             dispatch_release(&request);
@@ -91,6 +98,8 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_PLACE_UPDATE] = "PLACE.UPDATE",
         [COMMAND_PLACE_DELETE] = "PLACE.DELETE",
         [COMMAND_SYNC_PULL] = "SYNC.PULL",
+        [COMMAND_FRIEND_REQUEST] = "FRIEND.REQUEST",
+        [COMMAND_FRIEND_REQUESTS] = "FRIEND.REQUESTS",
     };
     return names[command];
 }
@@ -387,9 +396,9 @@ static struct json_object *place_delete_reply(sqlite3 *db, const DispatchRequest
     return dispatch_error(request->id, account_status_code(status), "Place request failed");
 }
 
-static struct json_object *finish_place_read(sqlite3 *db, const DispatchRequest *request,
+static struct json_object *finish_read_reply(sqlite3 *db, const DispatchRequest *request,
                                              const AccountRequest *metadata, AccountStatus status,
-                                             struct json_object *reply) {
+                                             struct json_object *reply, const char *message) {
     if (status == ACCOUNT_OK) {
         char utc[ACCOUNT_UTC_SIZE];
         if (account_format_utc(time(NULL), utc)) {
@@ -404,7 +413,7 @@ static struct json_object *finish_place_read(sqlite3 *db, const DispatchRequest 
         return reply;
     }
     json_object_put(reply);
-    return dispatch_error(request->id, account_status_code(status), "Place request failed");
+    return dispatch_error(request->id, account_status_code(status), message);
 }
 
 static struct json_object *place_sync_reply(sqlite3 *db, const DispatchRequest *request,
@@ -424,7 +433,7 @@ static struct json_object *place_sync_reply(sqlite3 *db, const DispatchRequest *
         }
         place_changes_free(rows, count);
     }
-    return finish_place_read(db, request, metadata, status, reply);
+    return finish_read_reply(db, request, metadata, status, reply, "Place request failed");
 }
 
 static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *request,
@@ -462,7 +471,70 @@ static struct json_object *place_reply(sqlite3 *db, const DispatchRequest *reque
             status = place_list_response(request->id, rows, count, (size_t)filter.limit, &reply);
         }
     }
-    return finish_place_read(db, request, metadata, status, reply);
+    return finish_read_reply(db, request, metadata, status, reply, "Place request failed");
+}
+
+static struct json_object *friend_request_reply(sqlite3 *db, const DispatchRequest *request,
+                                                const WorkerMessage *job,
+                                                const AccountRequest *metadata) {
+    char username[ACCOUNT_USERNAME_MAX + 1];
+    if (!friend_request_parse(request->payload, username)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Friend request failed");
+    }
+    char utc[ACCOUNT_UTC_SIZE];
+    if (!account_format_utc(time(NULL), utc)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Friend request failed");
+    }
+    static const char reply_without_id[] =
+        "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,\"data\":{\"request\":{"
+        "\"id\":9223372036854775807,\"sender_id\":9223372036854775807,"
+        "\"sender_username\":\"01234567890123456789012345678901\","
+        "\"recipient_id\":9223372036854775807,"
+        "\"recipient_username\":\"01234567890123456789012345678901\","
+        "\"status\":\"ACCEPTED\",\"created_at\":\"0000-00-00T00:00:00Z\","
+        "\"responded_at\":\"0000-00-00T00:00:00Z\"}}}";
+    if (!response_fits(request->id, sizeof(reply_without_id) - 1)) {
+        return NULL;
+    }
+    FriendRequestRow created;
+    const AccountStatus status = friend_send_request(
+        db, job->identity.session_id, metadata, username, utc, &created);
+    if (status == ACCOUNT_OK) {
+        return friend_request_response(request->id, &created);
+    }
+    return dispatch_error(request->id, account_status_code(status), "Friend request failed");
+}
+
+static struct json_object *friend_requests_reply(sqlite3 *db, const DispatchRequest *request,
+                                                 const WorkerMessage *job,
+                                                 const AccountRequest *metadata) {
+    FriendDirection direction = FRIEND_DIR_INCOMING;
+    int64_t after_id = 0;
+    int limit = FRIEND_DEFAULT_LIMIT;
+    AccountStatus status = ACCOUNT_INVALID_PAYLOAD;
+    struct json_object *reply = NULL;
+    if (friend_requests_parse(request->payload, &direction, &after_id, &limit)) {
+        FriendRequestRow rows[FRIEND_MAX_LIMIT + 1];
+        size_t count = 0;
+        status = friend_list_requests(db, job->identity.session_id, metadata->user_id,
+                                      direction, after_id, limit, rows, &count);
+        if (status == ACCOUNT_OK) {
+            status = friend_requests_response(request->id, rows, count, (size_t)limit, &reply);
+        }
+    }
+    return finish_read_reply(db, request, metadata, status, reply, "Friend request failed");
+}
+
+static struct json_object *friend_reply(sqlite3 *db, const DispatchRequest *request,
+                                        const WorkerMessage *job, const AccountRequest *metadata) {
+    if (request->command == COMMAND_FRIEND_REQUEST) {
+        return friend_request_reply(db, request, job, metadata);
+    }
+    return friend_requests_reply(db, request, job, metadata);
 }
 
 bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *context) {
@@ -478,6 +550,8 @@ bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *c
         };
         if (place_command(request.command)) {
             request.response = place_reply(worker->db, &request, job, &metadata);
+        } else if (friend_command(request.command)) {
+            request.response = friend_reply(worker->db, &request, job, &metadata);
         } else if (request.command == COMMAND_REGISTER || request.command == COMMAND_ME) {
             request.response = account_reply(worker->db, &request, job, &metadata);
         } else {

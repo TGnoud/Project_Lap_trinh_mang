@@ -111,6 +111,8 @@ static struct json_object *dispatch_object(struct json_object *request, Dispatch
         {"PLACE.UPDATE", COMMAND_PLACE_UPDATE, NULL},
         {"PLACE.DELETE", COMMAND_PLACE_DELETE, NULL},
         {"SYNC.PULL", COMMAND_SYNC_PULL, NULL},
+        {"FRIEND.REQUEST", COMMAND_FRIEND_REQUEST, NULL},
+        {"FRIEND.REQUESTS", COMMAND_FRIEND_REQUESTS, NULL},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {

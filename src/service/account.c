@@ -17,6 +17,8 @@ const char *account_status_code(AccountStatus status) {
         [ACCOUNT_NOT_FOUND] = "NOT_FOUND",
         [ACCOUNT_ID_CONFLICT] = "ID_CONFLICT",
         [ACCOUNT_CONFLICT] = "CONFLICT",
+        [ACCOUNT_REQUEST_PENDING] = "REQUEST_PENDING",
+        [ACCOUNT_ALREADY_FRIENDS] = "ALREADY_FRIENDS",
         [ACCOUNT_DB_BUSY] = "DB_BUSY",
         [ACCOUNT_INTERNAL_ERROR] = "INTERNAL_ERROR",
         [ACCOUNT_INVALID_CREDENTIALS] = "INVALID_CREDENTIALS",
@@ -48,6 +50,10 @@ static bool valid_username(const char *username, size_t size) {
         }
     }
     return true;
+}
+
+bool account_valid_username(const char *username, size_t size) {
+    return valid_username(username, size);
 }
 
 bool account_valid_credentials(const char *username, size_t username_size, size_t password_size) {

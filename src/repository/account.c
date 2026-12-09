@@ -34,6 +34,29 @@ DbStatus account_insert(sqlite3 *db, AccountProfile *profile,
     return status;
 }
 
+static DbStatus read_profile(sqlite3_stmt *stmt, int id_col, int64_t known_id, int username_col,
+                             int created_col, AccountProfile *profile, bool *found) {
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        return db_map_error(rc);
+    }
+    const int64_t user_id = id_col >= 0 ? sqlite3_column_int64(stmt, id_col) : known_id;
+    const unsigned char *username = sqlite3_column_text(stmt, username_col);
+    const unsigned char *created_at = sqlite3_column_text(stmt, created_col);
+    const int username_size = sqlite3_column_bytes(stmt, username_col);
+    const int created_at_size = sqlite3_column_bytes(stmt, created_col);
+    if (user_id <= 0 || username == NULL || username_size <= 0 ||
+        username_size > ACCOUNT_USERNAME_MAX || created_at == NULL ||
+        created_at_size != ACCOUNT_UTC_SIZE - 1) {
+        return DB_ERROR;
+    }
+    *profile = (AccountProfile){.user_id = user_id};
+    memcpy(profile->username, username, (size_t)username_size);
+    memcpy(profile->created_at, created_at, (size_t)created_at_size);
+    *found = true;
+    return DB_OK;
+}
+
 DbStatus account_find(sqlite3 *db, int64_t user_id, AccountProfile *profile, bool *found) {
     static const char sql[] = "SELECT username,created_at FROM users WHERE id=?1;";
     sqlite3_stmt *stmt = NULL;
@@ -42,27 +65,29 @@ DbStatus account_find(sqlite3 *db, int64_t user_id, AccountProfile *profile, boo
     if (prepare != SQLITE_OK) {
         return db_map_error(prepare);
     }
-    int rc = sqlite3_bind_int64(stmt, 1, user_id);
-    if (rc == SQLITE_OK) {
-        rc = sqlite3_step(stmt);
-        if (rc == SQLITE_ROW) {
-            const unsigned char *username = sqlite3_column_text(stmt, 0);
-            const unsigned char *created_at = sqlite3_column_text(stmt, 1);
-            const int username_size = sqlite3_column_bytes(stmt, 0);
-            const int created_at_size = sqlite3_column_bytes(stmt, 1);
-            if (username != NULL && username_size > 0 && username_size <= ACCOUNT_USERNAME_MAX &&
-                created_at != NULL && created_at_size == ACCOUNT_UTC_SIZE - 1) {
-                *profile = (AccountProfile){.user_id = user_id};
-                memcpy(profile->username, username, (size_t)username_size);
-                memcpy(profile->created_at, created_at, (size_t)created_at_size);
-                *found = true;
-            } else {
-                rc = SQLITE_ERROR;
-            }
-        }
-    }
+    const int bind = sqlite3_bind_int64(stmt, 1, user_id);
+    const DbStatus status = bind == SQLITE_OK
+        ? read_profile(stmt, -1, user_id, 0, 1, profile, found)
+        : db_map_error(bind);
     sqlite3_finalize(stmt);
-    return db_map_error(rc);
+    return status;
+}
+
+DbStatus account_find_by_username(sqlite3 *db, const char *username, AccountProfile *profile,
+                                  bool *found) {
+    static const char sql[] = "SELECT id,username,created_at FROM users WHERE username=?1;";
+    sqlite3_stmt *stmt = NULL;
+    *found = false;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    const int bind = sqlite3_bind_text(stmt, 1, username, -1, SQLITE_STATIC);
+    const DbStatus status = bind == SQLITE_OK
+        ? read_profile(stmt, 0, 0, 1, 2, profile, found)
+        : db_map_error(bind);
+    sqlite3_finalize(stmt);
+    return status;
 }
 
 DbStatus account_find_verifier(sqlite3 *db, const char *username, AccountVerifier *verifier) {

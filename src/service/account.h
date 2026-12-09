@@ -15,6 +15,8 @@ typedef enum {
     ACCOUNT_NOT_FOUND,
     ACCOUNT_ID_CONFLICT,
     ACCOUNT_CONFLICT,
+    ACCOUNT_REQUEST_PENDING,
+    ACCOUNT_ALREADY_FRIENDS,
     ACCOUNT_DB_BUSY,
     ACCOUNT_INTERNAL_ERROR,
     ACCOUNT_INVALID_CREDENTIALS,
@@ -25,6 +27,7 @@ typedef enum {
 
 const char *account_status_code(AccountStatus status);
 bool account_format_utc(time_t now, char timestamp[ACCOUNT_UTC_SIZE]);
+bool account_valid_username(const char *username, size_t size);
 bool account_valid_credentials(const char *username, size_t username_size, size_t password_size);
 bool account_derive_hash(const char *password, size_t size, const unsigned char salt[ACCOUNT_SALT_SIZE],
                          int iterations, unsigned char hash[ACCOUNT_HASH_SIZE]);
