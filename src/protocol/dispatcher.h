@@ -24,6 +24,7 @@ typedef enum {
     COMMAND_FRIEND_RESPOND,
     COMMAND_FRIEND_REMOVE,
     COMMAND_FRIEND_LIST,
+    COMMAND_SHARE_TAG,
 } RequestCommand;
 
 typedef struct {

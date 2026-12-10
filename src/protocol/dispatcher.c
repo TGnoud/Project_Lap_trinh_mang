@@ -116,6 +116,7 @@ static struct json_object *dispatch_object(struct json_object *request, Dispatch
         {"FRIEND.RESPOND", COMMAND_FRIEND_RESPOND, NULL},
         {"FRIEND.REMOVE", COMMAND_FRIEND_REMOVE, NULL},
         {"FRIEND.LIST", COMMAND_FRIEND_LIST, NULL},
+        {"SHARE.TAG", COMMAND_SHARE_TAG, NULL},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {

@@ -3,6 +3,7 @@
 #include "protocol/dispatcher.h"
 #include "protocol/friend.h"
 #include "protocol/place.h"
+#include "protocol/share.h"
 #include "service/account.h"
 #include "service/session.h"
 #include "transport/tcp.h"
@@ -24,13 +25,18 @@ static bool friend_command(RequestCommand command) {
            command == COMMAND_FRIEND_LIST;
 }
 
+static bool share_command(RequestCommand command) {
+    return command == COMMAND_SHARE_TAG;
+}
+
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
                             int64_t now, void *context) {
     DispatchRequest request = dispatch_request(body, body_size);
     if (request.command != COMMAND_LOCAL) {
         const PollRoute route = request.command == COMMAND_ME ||
                                 place_command(request.command) ||
-                                friend_command(request.command)
+                                friend_command(request.command) ||
+                                share_command(request.command)
                               ? POLL_ROUTE_BUSINESS : POLL_ROUTE_AUTH;
         if (poll_submit_request(context, client, route, body, body_size, now)) {
             dispatch_release(&request);
@@ -105,6 +111,7 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_FRIEND_RESPOND] = "FRIEND.RESPOND",
         [COMMAND_FRIEND_REMOVE] = "FRIEND.REMOVE",
         [COMMAND_FRIEND_LIST] = "FRIEND.LIST",
+        [COMMAND_SHARE_TAG] = "SHARE.TAG",
     };
     return names[command];
 }
@@ -628,6 +635,80 @@ static struct json_object *friend_reply(sqlite3 *db, const DispatchRequest *requ
     return friend_requests_reply(db, request, job, metadata);
 }
 
+typedef struct {
+    struct json_object *request_id;
+    struct json_object *snapshot_obj;
+    struct json_object *reply;
+} ShareTagEncodeContext;
+
+static bool encode_share_snapshot(const PlaceRow *place, const char **snapshot_json,
+                                  int *snapshot_size, void *context) {
+    ShareTagEncodeContext *ctx = context;
+    ctx->snapshot_obj = share_snapshot_json(place);
+    size_t bytes = 0;
+    const char *json = ctx->snapshot_obj != NULL
+        ? json_object_to_json_string_length(ctx->snapshot_obj, JSON_C_TO_STRING_PLAIN, &bytes)
+        : NULL;
+    if (json == NULL) {
+        return false;
+    }
+    *snapshot_json = json;
+    *snapshot_size = (int)bytes;
+    return true;
+}
+
+static AccountStatus encode_share_tag_reply(const ShareRow *shares, size_t count, void *context) {
+    ShareTagEncodeContext *ctx = context;
+    struct json_object *reply = share_tag_response(ctx->request_id, shares, count);
+    size_t reply_size = 0;
+    if (reply == NULL ||
+        json_object_to_json_string_length(reply, JSON_C_TO_STRING_PLAIN, &reply_size) == NULL) {
+        json_object_put(reply);
+        return ACCOUNT_INTERNAL_ERROR;
+    }
+    if (reply_size > FRAME_MAX_SIZE) {
+        json_object_put(reply);
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
+    ctx->reply = reply;
+    return ACCOUNT_OK;
+}
+
+static struct json_object *share_reply(sqlite3 *db, const DispatchRequest *request,
+                                       const WorkerMessage *job, const AccountRequest *metadata) {
+    char place_id[PLACE_UUID_SIZE + 1];
+    int64_t expected_version = 0;
+    int64_t recipient_ids[SHARE_MAX_RECIPIENTS];
+    size_t recipient_count = 0;
+    if (!share_tag_parse(request->payload, place_id, &expected_version,
+                         recipient_ids, &recipient_count)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Share request failed");
+    }
+    char utc[ACCOUNT_UTC_SIZE];
+    if (!account_format_utc(time(NULL), utc)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Share request failed");
+    }
+    ShareTagEncodeContext ctx = {.request_id = request->id};
+    int64_t current_version = 0;
+    const AccountStatus status = share_tag(
+        db, job->identity.session_id, metadata, place_id, expected_version,
+        recipient_ids, recipient_count, utc, encode_share_snapshot, encode_share_tag_reply,
+        &ctx, &current_version);
+    json_object_put(ctx.snapshot_obj);
+    if (status == ACCOUNT_OK) {
+        return ctx.reply;
+    }
+    json_object_put(ctx.reply);
+    if (status == ACCOUNT_CONFLICT) {
+        return place_conflict_response(request->id, current_version);
+    }
+    return dispatch_error(request->id, account_status_code(status), "Share request failed");
+}
+
 bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *context) {
     DispatchRequest request = dispatch_request(job->body, job->body_size);
     if (request.command != COMMAND_LOCAL) {
@@ -643,6 +724,8 @@ bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *c
             request.response = place_reply(worker->db, &request, job, &metadata);
         } else if (friend_command(request.command)) {
             request.response = friend_reply(worker->db, &request, job, &metadata);
+        } else if (share_command(request.command)) {
+            request.response = share_reply(worker->db, &request, job, &metadata);
         } else if (request.command == COMMAND_REGISTER || request.command == COMMAND_ME) {
             request.response = account_reply(worker->db, &request, job, &metadata);
         } else {

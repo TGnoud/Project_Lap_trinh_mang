@@ -59,7 +59,7 @@ target_link_libraries(place_transport PUBLIC place_build_options place_frame Thr
 
 add_library(place_repository STATIC
     src/repository/db.c src/repository/account.c src/repository/session.c src/repository/place.c
-    src/repository/friend.c)
+    src/repository/friend.c src/repository/share.c)
 target_include_directories(place_repository PUBLIC src)
 target_compile_definitions(place_repository PUBLIC
     PLACES_MIGRATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/migrations")
@@ -67,7 +67,8 @@ target_link_libraries(place_repository PUBLIC place_build_options SQLite::SQLite
 
 add_library(place_account STATIC
     src/service/account.c src/service/session.c src/service/auth_rate.c src/service/place.c
-    src/service/friend.c src/protocol/place.c src/protocol/friend.c src/server/account_dispatch.c)
+    src/service/friend.c src/service/share.c src/protocol/place.c src/protocol/friend.c
+    src/protocol/share.c src/server/account_dispatch.c)
 target_link_libraries(place_account PUBLIC place_repository place_transport place_dispatcher OpenSSL::Crypto)
 
 add_executable(place_server src/server/main.c)
@@ -217,4 +218,13 @@ if(BUILD_TESTING)
     add_test(NAME friend.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/friend_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(friend.tcp PROPERTIES LABELS w3 TIMEOUT 30)
+
+    add_executable(place_share_test tests/unit/share_test.c)
+    target_link_libraries(place_share_test PRIVATE place_account)
+    add_test(NAME share.unit COMMAND place_share_test)
+    set_tests_properties(share.unit PROPERTIES LABELS "w3;unit" TIMEOUT 15)
+
+    add_test(NAME share.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/share_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(share.tcp PROPERTIES LABELS w3 TIMEOUT 30)
 endif()
