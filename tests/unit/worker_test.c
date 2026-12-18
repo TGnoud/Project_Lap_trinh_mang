@@ -337,10 +337,120 @@ static void test_shutdown_finishes_active_and_cancels_queued(void) {
     assert(open_fd_count() == before);
 }
 
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    bool open;
+    int fetch_calls;
+    int64_t next_event_id;
+} PushTestState;
+
+static bool push_test_handler(const WorkerMessage *job, WorkerMessage *result, void *context) {
+    PushTestState *state = context;
+    if (job->kind == WORKER_JOB_PUSH_FETCH) {
+        pthread_mutex_lock(&state->mutex);
+        ++state->fetch_calls;
+        pthread_cond_broadcast(&state->cond);
+        while (!state->open) {
+            pthread_cond_wait(&state->cond, &state->mutex);
+        }
+        const int64_t eid = state->next_event_id;
+        state->next_event_id = 0;
+        pthread_mutex_unlock(&state->mutex);
+
+        result->effect = WORKER_PUSH_EVENT;
+        result->identity = job->identity;
+        if (eid > 0) {
+            const char *ev = "{\"v\":1,\"type\":\"event\",\"event\":\"TAGGED_PLACE\"}";
+            result->body = strdup(ev);
+            assert(result->body != NULL);
+            result->body_size = strlen(ev);
+            result->event_id = eid;
+        }
+        return true;
+    }
+    return worker_echo_handler(job, result, NULL);
+}
+
+static bool pass_through_dispatch(Connection *client, const char *body, size_t body_size,
+                                  int64_t now, void *context) {
+    return poll_submit_request(context, client, POLL_ROUTE_BUSINESS, body, body_size, now);
+}
+
+static void test_push_fetch_queue_full_and_race(void) {
+    const int before = open_fd_count();
+    const int listener = open_listener("127.0.0.1", 0);
+    const uint16_t port = (uint16_t)local_port(listener);
+    assert(listener >= 0 && port > 0);
+
+    PushTestState state = {.open = false, .next_event_id = 0};
+    assert(pthread_mutex_init(&state.mutex, NULL) == 0);
+    assert(pthread_cond_init(&state.cond, NULL) == 0);
+
+    Worker biz = {0};
+    // Capacity = 1 để dễ kiểm tra cả trường hợp queue đầy giữ push_dirty rồi tự thử lại.
+    assert(worker_init(&biz, 1, push_test_handler, &state) == 0);
+    static PollServer server;
+    assert(poll_server_init(&server, listener) == 0);
+    server.business_worker = &biz;
+    server.dispatch_request = pass_through_dispatch;
+
+    const int c1 = connect_to_server("127.0.0.1", port);
+    const int c2 = connect_to_server("127.0.0.1", port);
+    assert(c1 >= 0 && c2 >= 0);
+    while (count_active_clients(&server) < 2) {
+        assert(poll_server_step(&server, monotonic_ms(), 50) == 0);
+    }
+    Connection *bob = find_client(&server, 0);
+    Connection *carol = find_client(&server, 1);
+    bob->user_id = 2;
+    bob->session_id = 20;
+    bob->push_dirty = true;
+    carol->user_id = 3;
+    carol->session_id = 30;
+    carol->push_dirty = true;
+
+    // Lượt 1: bob chiếm slot duy nhất của queue (push_query_active=true), carol giữ push_dirty=true.
+    assert(poll_server_step(&server, monotonic_ms(), 10) == 0);
+    assert(bob->push_query_active && !bob->push_dirty);
+    assert(!carol->push_query_active && carol->push_dirty);
+
+    // Giả lập race login/tag: trong lúc bob đang push_query_active, SHARE.TAG bật lại push_dirty cho bob.
+    pthread_mutex_lock(&state.mutex);
+    while (state.fetch_calls < 1) {
+        pthread_cond_wait(&state.cond, &state.mutex);
+    }
+    bob->push_dirty = true;
+    state.next_event_id = 77;
+    state.open = true;
+    pthread_cond_broadcast(&state.cond);
+    pthread_mutex_unlock(&state.mutex);
+
+    // Sau khi hoàn tất, bob nhận event 77 và carol tự được retry fetch khi có chỗ.
+    FrameInput input = {0};
+    pump_until_frame(&server, c1, &input);
+    assert(strstr(input.reader.body, "\"TAGGED_PLACE\"") != NULL);
+    assert(bob->pending_event_id == 77);
+    for (int step = 0; step < 50 && state.fetch_calls < 2; ++step) {
+        assert(poll_server_step(&server, monotonic_ms(), 10) == 0);
+    }
+    assert(state.fetch_calls >= 2);
+    frame_reset(&input.reader);
+
+    assert(close(c1) == 0 && close(c2) == 0);
+    poll_server_stop(&server);
+    worker_destroy(&biz);
+    poll_server_destroy(&server);
+    pthread_cond_destroy(&state.cond);
+    pthread_mutex_destroy(&state.mutex);
+    assert(close(listener) == 0 && open_fd_count() == before);
+}
+
 int main(void) {
     test_worker_validation_and_drop();
     test_queue_full_returns_server_busy();
     test_nonblocking_io_stale_completion_and_auth_route();
     test_shutdown_finishes_active_and_cancels_queued();
+    test_push_fetch_queue_full_and_race();
     return 0;
 }

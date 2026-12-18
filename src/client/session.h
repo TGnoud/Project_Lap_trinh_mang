@@ -32,6 +32,7 @@ typedef enum {
     PENDING_DELETE,
     PENDING_SYNC,
     PENDING_CONFLICT_RELOAD,
+    PENDING_INBOX_ACK,
 } ClientPendingOp;
 
 typedef struct {
@@ -75,6 +76,7 @@ typedef struct {
     ClientPendingOp pending_op;
     char pending_request_id[32];
     char pending_place_id[CLIENT_UUID_SIZE + 1];
+    int64_t pending_event_id;
     int64_t pending_deadline_ms;
     int64_t next_sync_at_ms;
 } ClientSession;

@@ -254,6 +254,16 @@ static bool send_conflict_reload(ClientSession *session, const char *place_id, i
     return queue_request(session, PENDING_CONFLICT_RELOAD, "PLACE.GET", payload, place_id, now);
 }
 
+static bool send_inbox_ack(ClientSession *session, int64_t event_id, int64_t now) {
+    struct json_object *payload = json_object_new_object();
+    if (payload == NULL || !add_field(payload, "event_id", json_object_new_int64(event_id))) {
+        json_object_put(payload);
+        return false;
+    }
+    session->pending_event_id = event_id;
+    return queue_request(session, PENDING_INBOX_ACK, "INBOX.ACK", payload, NULL, now);
+}
+
 static bool parse_int64(const char *text, int64_t min_val, int64_t *out) {
     if (text == NULL || text[0] < '0' || text[0] > '9') {
         return false;
@@ -679,6 +689,10 @@ static void handle_response_error(ClientSession *session, ClientPendingOp op,
         return;
     }
 
+    if (op == PENDING_INBOX_ACK && strcmp(frame->error_code, "NOT_FOUND") == 0) {
+        client_cache_mark_event_acked(&session->cache, session->pending_event_id);
+    }
+
     fprintf(session->out, "SERVER_ERROR %s: %s\n", frame->error_code, frame->error_message);
     fflush(session->out);
 }
@@ -776,6 +790,11 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
                 pid, (long long)ver, del_at);
     } else if (op == PENDING_SYNC) {
         handle_sync_response(session, data, now);
+    } else if (op == PENDING_INBOX_ACK) {
+        int64_t acked_id = session->pending_event_id;
+        (void)json_int64(data, "event_id", &acked_id);
+        client_cache_mark_event_acked(&session->cache, acked_id);
+        fprintf(session->out, "ACK_OK event_id=%lld\n", (long long)acked_id);
     }
     fflush(session->out);
 }
@@ -788,7 +807,14 @@ static void handle_server_frame(ClientSession *session, const char *body, size_t
         return;
     }
     if (frame.kind == CLIENT_FRAME_EVENT) {
-        const ClientEventSeenStatus seen = client_cache_mark_event_seen(&session->cache, frame.event_id);
+        int64_t share_id = frame.event_id;
+        (void)json_int64(frame.data, "share_id", &share_id);
+        const char *shared_by = json_str(frame.data, "shared_by");
+        const char *place_name = json_str(frame.data, "place_name");
+        const bool should_ack = session->authenticated &&
+                                strcmp(frame.event_name, "TAGGED_PLACE") == 0;
+        const ClientEventSeenStatus seen = client_cache_record_event(
+            &session->cache, frame.event_id, share_id, shared_by, place_name, should_ack);
         if (seen == CLIENT_EVENT_NEW) {
             const char *payload = json_object_to_json_string_ext(frame.data, JSON_C_TO_STRING_PLAIN);
             fprintf(session->out, "EVENT %s id=%lld data=%s\n",
@@ -983,10 +1009,20 @@ static void pump_idle_work(ClientSession *session, int64_t now) {
     if (session->pending_op != PENDING_NONE || !session->running) {
         return;
     }
-    if (session->online && session->authenticated &&
-        (session->sync_needed || (session->next_sync_at_ms > 0 && now >= session->next_sync_at_ms))) {
-        (void)send_sync_pull(session, now);
-        return;
+    if (session->online && session->authenticated) {
+        if (session->sync_needed) {
+            (void)send_sync_pull(session, now);
+            return;
+        }
+        int64_t ack_event_id = 0;
+        if (client_cache_next_pending_ack(&session->cache, &ack_event_id)) {
+            (void)send_inbox_ack(session, ack_event_id, now);
+            return;
+        }
+        if (session->next_sync_at_ms > 0 && now >= session->next_sync_at_ms) {
+            (void)send_sync_pull(session, now);
+            return;
+        }
     }
     char line[CLIENT_STDIN_BUFFER_SIZE];
     if (pop_stdin_line(session, line, sizeof(line))) {
@@ -1000,7 +1036,9 @@ static int compute_wait_ms(const ClientSession *session, int64_t now, int max_wa
         return 0;
     }
     if (session->pending_op == PENDING_NONE) {
-        if ((session->online && session->authenticated && session->sync_needed) ||
+        int64_t ack_id = 0;
+        if ((session->online && session->authenticated &&
+             (session->sync_needed || client_cache_next_pending_ack(&session->cache, &ack_id))) ||
             memchr(session->stdin_buf, '\n', session->stdin_len) != NULL ||
             (session->stdin_eof && session->stdin_len > 0)) {
             return 0;
@@ -1032,9 +1070,12 @@ int client_session_step(ClientSession *session, int64_t now, int max_wait_ms) {
     if (session->online && session->tx_offset < session->tx_size) {
         flush_tx(session);
     }
+    int64_t pending_ack = 0;
+    const bool has_ack = session->online && session->authenticated &&
+                         client_cache_next_pending_ack(&session->cache, &pending_ack);
     if (!session->running ||
         (session->stdin_eof && session->stdin_len == 0 && session->pending_op == PENDING_NONE &&
-         !session->sync_needed && session->tx_offset == session->tx_size)) {
+         !session->sync_needed && !has_ack && session->tx_offset == session->tx_size)) {
         session->running = false;
         return 0;
     }

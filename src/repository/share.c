@@ -119,3 +119,120 @@ DbStatus share_find_by_source_recipient(sqlite3 *db, const char *source_place_id
     sqlite3_finalize(stmt);
     return db_map_error(rc);
 }
+
+#define SHARE_SELECT_COLUMNS                                                                       \
+    "SELECT s.id,s.sender_id,u.username,s.recipient_id,s.source_place_id,"                         \
+    "s.source_version,s.snapshot_json,s.created_at,s.acked_at"                                     \
+    " FROM shares s JOIN users u ON u.id=s.sender_id WHERE "
+
+DbStatus share_find_for_recipient(sqlite3 *db, int64_t share_id, int64_t recipient_id,
+                                  ShareRow *row, bool *found) {
+    static const char sql[] = SHARE_SELECT_COLUMNS "s.id=?1 AND s.recipient_id=?2;";
+    sqlite3_stmt *stmt = NULL;
+    *found = false;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    int rc = sqlite3_bind_int64(stmt, 1, share_id);
+    if (rc == SQLITE_OK && (rc = sqlite3_bind_int64(stmt, 2, recipient_id)) == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            if (read_share_row(stmt, row)) {
+                *found = true;
+            } else {
+                rc = SQLITE_ERROR;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}
+
+DbStatus share_select_inbox(sqlite3 *db, int64_t recipient_id, bool unacked_only,
+                            int64_t after_id, int limit, ShareRow *rows, size_t *count) {
+    static const char sql[] = SHARE_SELECT_COLUMNS
+        "s.recipient_id=?1 AND s.id>?2 AND (?3=0 OR s.acked_at IS NULL)"
+        " ORDER BY s.id ASC LIMIT ?4;";
+    *count = 0;
+    if (limit < 1 || limit > INBOX_MAX_LIMIT) {
+        return DB_ERROR;
+    }
+    const size_t capacity = (size_t)limit + 1;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 1, recipient_id)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 2, after_id)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int(stmt, 3, unacked_only ? 1 : 0)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int(stmt, 4, limit + 1)) == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (*count >= capacity || !read_share_row(stmt, &rows[*count])) {
+                share_rows_free(rows, *count);
+                *count = 0;
+                sqlite3_finalize(stmt);
+                return DB_ERROR;
+            }
+            ++*count;
+        }
+        const DbStatus status = db_map_error(rc);
+        if (status != DB_OK) {
+            share_rows_free(rows, *count);
+            *count = 0;
+        }
+        sqlite3_finalize(stmt);
+        return status;
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}
+
+DbStatus share_mark_acked(sqlite3 *db, int64_t share_id, int64_t recipient_id,
+                          const char *utc, bool *found) {
+    static const char sql[] =
+        "UPDATE shares SET acked_at=COALESCE(acked_at,?1) WHERE id=?2 AND recipient_id=?3;";
+    sqlite3_stmt *stmt = NULL;
+    *found = false;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_text(stmt, 1, utc, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, share_id) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 3, recipient_id) == SQLITE_OK) {
+        const int step = sqlite3_step(stmt);
+        if (step == SQLITE_DONE) {
+            *found = sqlite3_changes(db) == 1;
+            status = DB_OK;
+        } else if (db_map_error(step) == DB_BUSY) {
+            status = DB_BUSY;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus share_select_next_unacked(sqlite3 *db, int64_t recipient_id, ShareRow *row, bool *found) {
+    static const char sql[] = SHARE_SELECT_COLUMNS
+        "s.recipient_id=?1 AND s.acked_at IS NULL ORDER BY s.id ASC LIMIT 1;";
+    sqlite3_stmt *stmt = NULL;
+    *found = false;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    int rc = sqlite3_bind_int64(stmt, 1, recipient_id);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            if (read_share_row(stmt, row)) {
+                *found = true;
+            } else {
+                rc = SQLITE_ERROR;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}

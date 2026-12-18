@@ -11,7 +11,7 @@ from account_cases import check_error
 from friend_cases import remove_friend, respond_request, send_request
 from place_cases import UTC, create, delete, request, update, user, uuid
 from session_cases import connect, token_hash
-from socket_demo import running_server
+from socket_demo import receive, running_server
 
 
 def share_tag(sock, key, place_id, expected_version, recipient_ids):
@@ -66,6 +66,10 @@ def check_share_flow(alice, bob, carol, dave, stranger, extras, anon, a, b, c, d
     shares_v1 = tagged["data"]["shares"]
     assert len(shares_v1) == 2
     assert [row["recipient_id"] for row in shares_v1] == [b["user_id"], c["user_id"]]
+    # Bob đang online sẽ nhận push tự động TAGGED_PLACE ngay sau khi SHARE.TAG commit.
+    bob_event = json.loads(receive(bob).decode("utf-8"))
+    assert bob_event["type"] == "event" and bob_event["event"] == "TAGGED_PLACE"
+    assert bob_event["event_id"] == shares_v1[0]["event_id"]
     for row in shares_v1:
         assert row["share_id"] == row["event_id"] and row["sender_id"] == a["user_id"]
         assert row["shared_by"] == "alice" and row["source_place_id"] == uuid(1)

@@ -56,6 +56,25 @@ struct json_object *dispatch_error(struct json_object *id, const char *code, con
     return make_response(id, false, error);
 }
 
+struct json_object *dispatch_event(const char *event_name, int64_t event_id,
+                                   struct json_object *data) {
+    struct json_object *event = json_object_new_object();
+    if (event_name == NULL || event_id < 1 || data == NULL || event == NULL ||
+        !dispatch_add_field(event, "v", json_object_new_int(1)) ||
+        !dispatch_add_field(event, "type", json_object_new_string("event")) ||
+        !dispatch_add_field(event, "event", json_object_new_string(event_name)) ||
+        !dispatch_add_field(event, "event_id", json_object_new_int64(event_id))) {
+        json_object_put(data);
+        json_object_put(event);
+        return NULL;
+    }
+    if (!dispatch_add_field(event, "data", data)) {
+        json_object_put(event);
+        return NULL;
+    }
+    return event;
+}
+
 static struct json_object *ping(struct json_object *id, struct json_object *payload) {
     if (json_object_object_length(payload) != 0) {
         return dispatch_error(id, "VALIDATION_ERROR", "PING requires an empty payload");
@@ -117,6 +136,9 @@ static struct json_object *dispatch_object(struct json_object *request, Dispatch
         {"FRIEND.REMOVE", COMMAND_FRIEND_REMOVE, NULL},
         {"FRIEND.LIST", COMMAND_FRIEND_LIST, NULL},
         {"SHARE.TAG", COMMAND_SHARE_TAG, NULL},
+        {"INBOX.LIST", COMMAND_INBOX_LIST, NULL},
+        {"INBOX.ACK", COMMAND_INBOX_ACK, NULL},
+        {"SHARE.SAVE", COMMAND_SHARE_SAVE, NULL},
     };
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
         if (string_is(command, commands[i].name)) {

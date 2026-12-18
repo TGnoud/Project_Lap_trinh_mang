@@ -199,11 +199,34 @@ static void test_bad_listener(void) {
     assert(close(pipe_fds[0]) == 0);
 }
 
+static void test_event_ack_deadline(void) {
+    int peer;
+    Connection client = open_pair(&peer);
+    assert(!connection_queue_event(&client, 0, "{}", 2, 100));
+    assert(connection_queue_event(&client, 42, "{\"e\":1}", 7, 100));
+    assert(client.pending_event_id == 42 && client.event_ack_deadline == 0);
+    assert(connection_deadline(&client) == 100 + TX_TIMEOUT_MS);
+
+    // Sau khi ghi hết frame event ra socket, bắt đầu đếm EVENT_ACK_TIMEOUT_MS (15s).
+    assert(connection_service(&client, POLLOUT, 250));
+    assert(client.tx_first == NULL && client.pending_event_id == 42);
+    assert(client.event_ack_deadline == 250 + EVENT_ACK_TIMEOUT_MS);
+    assert(connection_deadline(&client) == 250 + EVENT_ACK_TIMEOUT_MS);
+    assert(!connection_expired(&client, 249 + EVENT_ACK_TIMEOUT_MS));
+    assert(connection_expired(&client, 250 + EVENT_ACK_TIMEOUT_MS));
+
+    char wire[16];
+    assert(read(peer, wire, sizeof(wire)) == FRAME_HEADER_SIZE + 7);
+    connection_close(&client);
+    assert(close(peer) == 0);
+}
+
 int main(void) {
     test_rx_timeout_and_hangup();
     test_tx_queue();
     test_blocking_cli_framing();
     test_timed_cli_framing();
     test_bad_listener();
+    test_event_ack_deadline();
     return 0;
 }

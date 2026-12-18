@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 struct json_object;
 
@@ -25,6 +26,9 @@ typedef enum {
     COMMAND_FRIEND_REMOVE,
     COMMAND_FRIEND_LIST,
     COMMAND_SHARE_TAG,
+    COMMAND_INBOX_LIST,
+    COMMAND_INBOX_ACK,
+    COMMAND_SHARE_SAVE,
 } RequestCommand;
 
 typedef struct {
@@ -46,5 +50,8 @@ bool dispatch_add_field(struct json_object *object, const char *key, struct json
 /* The success response takes ownership of data even on failure. */
 struct json_object *dispatch_success(struct json_object *id, struct json_object *data);
 struct json_object *dispatch_error(struct json_object *id, const char *code, const char *message);
+/* The event envelope takes ownership of data even on failure. */
+struct json_object *dispatch_event(const char *event_name, int64_t event_id,
+                                   struct json_object *data);
 
 #endif

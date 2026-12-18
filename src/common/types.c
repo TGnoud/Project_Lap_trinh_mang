@@ -10,6 +10,7 @@ const char *account_status_code(AccountStatus status) {
         [ACCOUNT_INVALID_STATE] = "INVALID_STATE",
         [ACCOUNT_USER_EXISTS] = "USER_EXISTS",
         [ACCOUNT_NOT_FOUND] = "NOT_FOUND",
+        [ACCOUNT_GONE] = "GONE",
         [ACCOUNT_ID_CONFLICT] = "ID_CONFLICT",
         [ACCOUNT_CONFLICT] = "CONFLICT",
         [ACCOUNT_REQUEST_PENDING] = "REQUEST_PENDING",

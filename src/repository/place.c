@@ -98,6 +98,30 @@ DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *
     return db_map_error(rc);
 }
 
+DbStatus place_find_by_share(sqlite3 *db, int64_t owner, int64_t source_share_id,
+                             PlaceRow *row, bool *found, bool *deleted) {
+    static const char sql[] = "SELECT " PLACE_COLUMNS ",deleted_at"
+                              " FROM places WHERE owner_id=?1 AND source_share_id=?2;";
+    sqlite3_stmt *stmt = NULL;
+    *found = false;
+    *deleted = false;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK && (rc = sqlite3_bind_int64(stmt, 1, owner)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 2, source_share_id)) == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            *deleted = sqlite3_column_type(stmt, 11) != SQLITE_NULL;
+            if (*deleted || read_place(stmt, row)) {
+                *found = true;
+            } else {
+                rc = SQLITE_ERROR;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return db_map_error(rc);
+}
+
 static DbStatus finish_cas_write(sqlite3 *db, int step) {
     if (step == SQLITE_DONE) {
         return sqlite3_changes(db) == 1 ? DB_OK : DB_CONSTRAINT;
@@ -124,6 +148,35 @@ DbStatus place_insert_own(sqlite3 *db, int64_t owner, const PlaceRow *row) {
         sqlite3_bind_int64(stmt, 7, row->version) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 8, row->created_at, -1, SQLITE_STATIC) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 9, row->updated_at, -1, SQLITE_STATIC) == SQLITE_OK) {
+        status = finish_cas_write(db, sqlite3_step(stmt));
+    }
+    sqlite3_finalize(stmt);
+    return status;
+}
+
+DbStatus place_insert_shared(sqlite3 *db, int64_t owner, const PlaceRow *row) {
+    static const char sql[] =
+        "INSERT INTO places(id,owner_id,name,address,category,note,version,created_at,updated_at,"
+        "source_type,source_share_id,shared_by)"
+        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'SHARED',?10,?11)"
+        " ON CONFLICT(owner_id,source_share_id) DO NOTHING;";
+    sqlite3_stmt *stmt = NULL;
+    const int prepare = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (prepare != SQLITE_OK) {
+        return db_map_error(prepare);
+    }
+    DbStatus status = DB_ERROR;
+    if (sqlite3_bind_text(stmt, 1, row->id, PLACE_UUID_SIZE, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, owner) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, row->name, row->name_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 4, row->address, row->address_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 5, row->category, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 6, row->note, row->note_size, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 7, row->version) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 8, row->created_at, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 9, row->updated_at, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 10, row->source_share_id) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 11, row->shared_by, row->shared_by_size, SQLITE_STATIC) == SQLITE_OK) {
         status = finish_cas_write(db, sqlite3_step(stmt));
     }
     sqlite3_finalize(stmt);

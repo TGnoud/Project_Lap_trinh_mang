@@ -164,10 +164,28 @@ bool worker_submit(Worker *worker, uint64_t connection_id, WorkerIdentity identi
         return false;
     }
     ring_push(&worker->jobs, (WorkerMessage){
+        .kind = WORKER_JOB_REQUEST,
         .connection_id = connection_id,
         .identity = identity,
         .body = copy,
         .body_size = body_size,
+    });
+    ++worker->pending_total;
+    pthread_cond_signal(&worker->cond);
+    pthread_mutex_unlock(&worker->mutex);
+    return true;
+}
+
+bool worker_submit_push_fetch(Worker *worker, uint64_t connection_id, WorkerIdentity identity) {
+    pthread_mutex_lock(&worker->mutex);
+    if (worker->stopping || worker->pending_total >= worker->capacity) {
+        pthread_mutex_unlock(&worker->mutex);
+        return false;
+    }
+    ring_push(&worker->jobs, (WorkerMessage){
+        .kind = WORKER_JOB_PUSH_FETCH,
+        .connection_id = connection_id,
+        .identity = identity,
     });
     ++worker->pending_total;
     pthread_cond_signal(&worker->cond);

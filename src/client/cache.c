@@ -10,6 +10,7 @@ void client_cache_init(ClientCache *cache) {
 void client_cache_clear(ClientCache *cache) {
     free(cache->items);
     free(cache->seen_events);
+    free(cache->events);
     memset(cache, 0, sizeof(*cache));
 }
 
@@ -95,6 +96,69 @@ ClientEventSeenStatus client_cache_mark_event_seen(ClientCache *cache, int64_t e
     }
     cache->seen_events[cache->seen_count++] = event_id;
     return CLIENT_EVENT_NEW;
+}
+
+ClientEventSeenStatus client_cache_record_event(ClientCache *cache, int64_t event_id,
+                                                int64_t share_id, const char *shared_by,
+                                                const char *place_name, bool queue_ack) {
+    const ClientEventSeenStatus seen = client_cache_mark_event_seen(cache, event_id);
+    if (seen == CLIENT_EVENT_OOM) {
+        return CLIENT_EVENT_OOM;
+    }
+    if (seen == CLIENT_EVENT_DUPLICATE) {
+        if (queue_ack) {
+            for (size_t i = 0; i < cache->event_count; ++i) {
+                if (cache->events[i].event_id == event_id && !cache->events[i].acked) {
+                    cache->events[i].ack_pending = true;
+                    break;
+                }
+            }
+        }
+        return CLIENT_EVENT_DUPLICATE;
+    }
+    if (cache->event_count == cache->event_capacity) {
+        const size_t next_cap = cache->event_capacity == 0 ? 16 : cache->event_capacity * 2;
+        ClientInboxEvent *grown = realloc(cache->events, next_cap * sizeof(*grown));
+        if (grown == NULL) {
+            return CLIENT_EVENT_OOM;
+        }
+        cache->events = grown;
+        cache->event_capacity = next_cap;
+    }
+    ClientInboxEvent *slot = &cache->events[cache->event_count++];
+    *slot = (ClientInboxEvent){
+        .event_id = event_id,
+        .share_id = share_id > 0 ? share_id : event_id,
+        .ack_pending = queue_ack,
+        .acked = false,
+    };
+    if (shared_by != NULL) {
+        snprintf(slot->shared_by, sizeof(slot->shared_by), "%s", shared_by);
+    }
+    if (place_name != NULL) {
+        snprintf(slot->place_name, sizeof(slot->place_name), "%s", place_name);
+    }
+    return CLIENT_EVENT_NEW;
+}
+
+bool client_cache_next_pending_ack(const ClientCache *cache, int64_t *event_id) {
+    for (size_t i = 0; i < cache->event_count; ++i) {
+        if (cache->events[i].ack_pending && !cache->events[i].acked) {
+            *event_id = cache->events[i].event_id;
+            return true;
+        }
+    }
+    return false;
+}
+
+void client_cache_mark_event_acked(ClientCache *cache, int64_t event_id) {
+    for (size_t i = 0; i < cache->event_count; ++i) {
+        if (cache->events[i].event_id == event_id) {
+            cache->events[i].acked = true;
+            cache->events[i].ack_pending = false;
+            return;
+        }
+    }
 }
 
 void client_cache_print_place(const ClientPlace *place, bool stale, FILE *out) {

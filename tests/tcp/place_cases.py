@@ -47,8 +47,8 @@ def fixtures(db, alice, bob):
         for i, owner, name, address, cat, note, version, deleted in rows
     ))
     share = db.execute("""INSERT INTO shares(sender_id,recipient_id,source_place_id,source_version,
-                         snapshot_json,created_at) VALUES(?,?,?,?,?,?)""",
-                       (bob, alice, uuid(6), 1, "{}", UTC)).lastrowid
+                         snapshot_json,created_at,acked_at) VALUES(?,?,?,?,?,?,?)""",
+                       (bob, alice, uuid(6), 1, "{}", UTC, UTC)).lastrowid
     db.execute("""INSERT INTO places(id,owner_id,name,address,category,created_at,updated_at,
                   source_type,source_share_id,shared_by) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                (uuid(7), alice, "Bản sao nhận từ Bob", "16", "COFFEE", UTC, UTC, "SHARED", share, "bob"))

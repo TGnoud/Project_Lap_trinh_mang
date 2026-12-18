@@ -172,24 +172,112 @@ static void apply_revocation(PollServer *server, Connection *requester, const Wo
     }
 }
 
+static void mark_user_push_dirty(PollServer *server, int64_t user_id) {
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        Connection *client = &server->clients[i];
+        if (client->fd >= 0 && client->user_id == user_id &&
+            !client->session_suspended && !client->close_after_tx) {
+            client->push_dirty = true;
+        }
+    }
+}
+
+static void release_acked_event(PollServer *server, int64_t user_id, int64_t event_id) {
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        Connection *client = &server->clients[i];
+        if (client->fd >= 0 && client->user_id == user_id &&
+            !client->session_suspended && !client->close_after_tx &&
+            client->pending_event_id == event_id) {
+            client->pending_event_id = 0;
+            client->event_ack_deadline = 0;
+            client->push_dirty = true;
+        }
+    }
+}
+
+// Đẩy tối đa 1 event chưa ACK mỗi socket (mô hình server push như 4-Chap4/chat_server.c).
+static void pump_pushes(PollServer *server) {
+    if (server->business_worker == NULL || server->dispatch_request == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < POLL_MAX_CLIENTS; ++i) {
+        Connection *client = &server->clients[i];
+        if (client->fd < 0 || client->user_id <= 0 || !client->push_dirty ||
+            client->push_query_active || client->pending_event_id > 0 ||
+            client->session_suspended || client->close_after_tx ||
+            client->tx_bytes >= TX_PAUSE_BYTES) {
+            continue;
+        }
+        const WorkerIdentity identity = {
+            .user_id = client->user_id,
+            .session_id = client->session_id,
+            .peer_ipv4 = client->peer_ipv4,
+        };
+        if (!worker_submit_push_fetch(server->business_worker, client->connection_id, identity)) {
+            // Queue đầy: giữ push_dirty = true để tự thử lại khi có slot trống.
+            return;
+        }
+        client->push_query_active = true;
+        client->push_dirty = false;
+    }
+}
+
 static void apply_result(PollServer *server, const WorkerMessage *result, int64_t now) {
     Connection *client = find_client(server, result->connection_id);
+    if (result->effect == WORKER_PUSH_EVENT) {
+        if (client == NULL || client->close_after_tx) {
+            return;
+        }
+        client->push_query_active = false;
+        if (result->event_id > 0 && result->body != NULL &&
+            client->user_id == result->identity.user_id &&
+            client->session_id == result->identity.session_id &&
+            client->pending_event_id == 0) {
+            if (connection_expired(client, now) ||
+                !connection_queue_event(client, result->event_id, result->body,
+                                        result->body_size, now)) {
+                close_client(server, client);
+            }
+        }
+        return;
+    }
     if (result->effect == WORKER_REVOKE_SESSION) {
         apply_revocation(server, client, result, now);
         return;
     }
     if (client == NULL || client->close_after_tx) {
+        if (result->effect == WORKER_NOTIFY_SHARE) {
+            for (size_t i = 0; i < result->notify_count; ++i) {
+                mark_user_push_dirty(server, result->notify_user_ids[i]);
+            }
+        } else if (result->effect == WORKER_ACK_EVENT) {
+            release_acked_event(server, result->identity.user_id, result->event_id);
+        }
         return;
     }
     if (result->body == NULL || connection_expired(client, now) ||
         !connection_queue_frame(client, result->body, result->body_size, now)) {
         close_client(server, client);
+        if (result->effect == WORKER_NOTIFY_SHARE) {
+            for (size_t i = 0; i < result->notify_count; ++i) {
+                mark_user_push_dirty(server, result->notify_user_ids[i]);
+            }
+        } else if (result->effect == WORKER_ACK_EVENT) {
+            release_acked_event(server, result->identity.user_id, result->event_id);
+        }
         return;
     }
     client->request_active = false;
     if (result->effect == WORKER_ATTACH_SESSION) {
         client->session_id = result->identity.session_id;
         client->user_id = result->identity.user_id;
+        client->push_dirty = true;
+    } else if (result->effect == WORKER_NOTIFY_SHARE) {
+        for (size_t i = 0; i < result->notify_count; ++i) {
+            mark_user_push_dirty(server, result->notify_user_ids[i]);
+        }
+    } else if (result->effect == WORKER_ACK_EVENT) {
+        release_acked_event(server, result->identity.user_id, result->event_id);
     }
     if (client->auth_job_active) {
         client->auth_deadline = client->user_id == 0 && server->dispatch_request != NULL
@@ -279,6 +367,7 @@ int poll_server_step(PollServer *server, int64_t now, int max_wait_ms) {
     if (fds[0].revents & POLLIN) {
         accept_clients(server, now);
     }
+    pump_pushes(server);
     return 0;
 }
 

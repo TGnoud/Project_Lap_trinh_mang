@@ -28,6 +28,15 @@ typedef struct {
 } ClientPlace;
 
 typedef struct {
+    int64_t event_id;
+    int64_t share_id;
+    char shared_by[40];
+    char place_name[CLIENT_NAME_MAX + 1];
+    bool ack_pending;
+    bool acked;
+} ClientInboxEvent;
+
+typedef struct {
     int64_t user_id;
     char username[40];
     int64_t sync_cursor;
@@ -38,6 +47,9 @@ typedef struct {
     int64_t *seen_events;
     size_t seen_count;
     size_t seen_capacity;
+    ClientInboxEvent *events;
+    size_t event_count;
+    size_t event_capacity;
 } ClientCache;
 
 void client_cache_init(ClientCache *cache);
@@ -56,6 +68,12 @@ typedef enum {
 
 /* Records event_id if unseen; distinguishes duplicate from allocation failure. */
 ClientEventSeenStatus client_cache_mark_event_seen(ClientCache *cache, int64_t event_id);
+/* Stores inbox event metadata in RAM per account before ACK; deduplicates display on reconnect. */
+ClientEventSeenStatus client_cache_record_event(ClientCache *cache, int64_t event_id,
+                                                int64_t share_id, const char *shared_by,
+                                                const char *place_name, bool queue_ack);
+bool client_cache_next_pending_ack(const ClientCache *cache, int64_t *event_id);
+void client_cache_mark_event_acked(ClientCache *cache, int64_t event_id);
 
 void client_cache_print_place(const ClientPlace *place, bool stale, FILE *out);
 size_t client_cache_print_list(const ClientCache *cache, const char *category,

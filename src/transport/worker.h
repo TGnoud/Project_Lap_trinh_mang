@@ -1,6 +1,8 @@
 #ifndef PLACES_WORKER_H
 #define PLACES_WORKER_H
 
+#include "common/types.h"
+
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -19,15 +21,27 @@ typedef struct {
 } WorkerIdentity;
 
 typedef enum {
-    WORKER_REPLY,
+    WORKER_JOB_REQUEST = 0,
+    WORKER_JOB_PUSH_FETCH,
+} WorkerJobKind;
+
+typedef enum {
+    WORKER_REPLY = 0,
     WORKER_ATTACH_SESSION,
     WORKER_REVOKE_SESSION,
+    WORKER_NOTIFY_SHARE,
+    WORKER_ACK_EVENT,
+    WORKER_PUSH_EVENT,
 } WorkerEffect;
 
 typedef struct {
+    WorkerJobKind kind;
     uint64_t connection_id;
     WorkerIdentity identity;
     WorkerEffect effect;
+    int64_t event_id;
+    int64_t notify_user_ids[SHARE_MAX_RECIPIENTS];
+    size_t notify_count;
     char *body;
     size_t body_size;
 } WorkerMessage;
@@ -63,6 +77,7 @@ void worker_destroy(Worker *worker);
 
 bool worker_submit(Worker *worker, uint64_t connection_id, WorkerIdentity identity,
                    const char *body, size_t body_size);
+bool worker_submit_push_fetch(Worker *worker, uint64_t connection_id, WorkerIdentity identity);
 int worker_notify_fd(const Worker *worker);
 void worker_drain_notify(Worker *worker);
 bool worker_take_result(Worker *worker, WorkerMessage *result);

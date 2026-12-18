@@ -290,10 +290,41 @@ static void test_session_events_sync_conflict_offline_and_reconnect(void) {
              json_object_get_string(json_object_object_get(req, "request_id")));
     json_object_put(req);
     send_json(sv[1], reply);
+    // Sau khi hoàn tất SYNC.PULL, CLI tự động gửi INBOX.ACK cho event_id=99 đã lưu trong RAM.
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "INBOX.ACK") == 0);
+    assert(json_object_get_int64(json_object_object_get(json_object_object_get(req, "payload"), "event_id")) == 99);
+    snprintf(reply, sizeof(reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":{\"event_id\":99}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], reply);
     pump_steps(&session, 4, monotonic_ms());
     fflush(out_fp);
     assert(strstr(out_buf, "EVENT TAGGED_PLACE id=99") != NULL);
+    assert(strstr(out_buf, "ACK_OK event_id=99") != NULL);
+    // ACK không tự tạo bản sao trong cache địa điểm.
     assert(session.cache.count == 1 && session.cache.sync_cursor == 2);
+    assert(session.cache.event_count == 1 && session.cache.events[0].acked);
+    int64_t next_ack = 0;
+    assert(!client_cache_next_pending_ack(&session.cache, &next_ack));
+
+    // Reconnect nhận lại event chưa ACK (id=100) chỉ hiển thị 1 lần nhưng vẫn tự ACK.
+    send_json(sv[1], "{\"v\":1,\"type\":\"event\",\"event\":\"TAGGED_PLACE\",\"event_id\":100,"
+                     "\"data\":{\"share_id\":100,\"shared_by\":\"bob\",\"place_name\":\"Quán X\"}}");
+    send_json(sv[1], "{\"v\":1,\"type\":\"event\",\"event\":\"TAGGED_PLACE\",\"event_id\":100,"
+                     "\"data\":{\"share_id\":100,\"shared_by\":\"bob\",\"place_name\":\"Quán X\"}}");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "INBOX.ACK") == 0);
+    assert(json_object_get_int64(json_object_object_get(json_object_object_get(req, "payload"), "event_id")) == 100);
+    snprintf(reply, sizeof(reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":false,"
+             "\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"gone\"}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], reply);
+    pump_steps(&session, 3, monotonic_ms());
+    assert(!client_cache_next_pending_ack(&session.cache, &next_ack));
 
     // 3. CONFLICT khi update -> CLI tự gửi PLACE.GET tải bản mới và không tự ghi đè.
     write_all(stdin_pipe[1],

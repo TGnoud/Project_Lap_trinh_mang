@@ -30,7 +30,8 @@ static bool friend_command(RequestCommand command) {
 }
 
 static bool share_command(RequestCommand command) {
-    return command == COMMAND_SHARE_TAG;
+    return command == COMMAND_SHARE_TAG || command == COMMAND_INBOX_LIST ||
+           command == COMMAND_INBOX_ACK || command == COMMAND_SHARE_SAVE;
 }
 
 bool handle_server_request(Connection *client, const char *body, size_t body_size,
@@ -76,6 +77,9 @@ static const char *command_name(RequestCommand command) {
         [COMMAND_FRIEND_REMOVE] = "FRIEND.REMOVE",
         [COMMAND_FRIEND_LIST] = "FRIEND.LIST",
         [COMMAND_SHARE_TAG] = "SHARE.TAG",
+        [COMMAND_INBOX_LIST] = "INBOX.LIST",
+        [COMMAND_INBOX_ACK] = "INBOX.ACK",
+        [COMMAND_SHARE_SAVE] = "SHARE.SAVE",
     };
     return names[command];
 }
@@ -638,8 +642,100 @@ static AccountStatus encode_share_tag_reply(const ShareRow *shares, size_t count
     return ACCOUNT_OK;
 }
 
+static struct json_object *inbox_list_reply(sqlite3 *db, const DispatchRequest *request,
+                                            const WorkerMessage *job,
+                                            const AccountRequest *metadata) {
+    bool unacked_only = false;
+    int64_t after_id = 0;
+    int limit = INBOX_DEFAULT_LIMIT;
+    AccountStatus status = ACCOUNT_INVALID_PAYLOAD;
+    struct json_object *reply = NULL;
+    if (inbox_list_parse(request->payload, &unacked_only, &after_id, &limit)) {
+        ShareRow rows[INBOX_MAX_LIMIT + 1];
+        size_t count = 0;
+        status = share_list_inbox(db, job->identity.session_id, metadata->user_id,
+                                  unacked_only, after_id, limit, rows, &count);
+        if (status == ACCOUNT_OK) {
+            status = inbox_list_response(request->id, rows, count, (size_t)limit, &reply);
+        }
+        share_rows_free(rows, count);
+    }
+    return finish_read_reply(db, request, metadata, status, reply, "Inbox request failed");
+}
+
+static struct json_object *inbox_ack_reply(sqlite3 *db, const DispatchRequest *request,
+                                           const WorkerMessage *job,
+                                           const AccountRequest *metadata,
+                                           WorkerMessage *result) {
+    int64_t event_id = 0;
+    if (!inbox_ack_parse(request->payload, &event_id)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Inbox request failed");
+    }
+    char utc[ACCOUNT_UTC_SIZE];
+    if (!account_format_utc(time(NULL), utc)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Inbox request failed");
+    }
+    static const char reply_without_id[] =
+        "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,"
+        "\"data\":{\"event_id\":9223372036854775807}}";
+    if (!protocol_response_fits(request->id, sizeof(reply_without_id) - 1)) {
+        return NULL;
+    }
+    const AccountStatus status = share_ack(db, job->identity.session_id, metadata, event_id, utc);
+    if (status == ACCOUNT_OK) {
+        result->effect = WORKER_ACK_EVENT;
+        result->event_id = event_id;
+        result->identity = job->identity;
+        return inbox_ack_response(request->id, event_id);
+    }
+    return dispatch_error(request->id, account_status_code(status), "Inbox request failed");
+}
+
+static struct json_object *share_save_reply(sqlite3 *db, const DispatchRequest *request,
+                                            const WorkerMessage *job,
+                                            const AccountRequest *metadata) {
+    int64_t share_id = 0;
+    if (!share_save_parse(request->payload, &share_id)) {
+        account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INVALID_PAYLOAD),
+                              "Share request failed");
+    }
+    char utc[ACCOUNT_UTC_SIZE];
+    if (!account_format_utc(time(NULL), utc)) {
+        account_reject(db, metadata, ACCOUNT_INTERNAL_ERROR);
+        return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
+                              "Share request failed");
+    }
+    PlaceUpdateEncodeContext ctx = {.request_id = request->id};
+    const AccountStatus status = share_save(
+        db, job->identity.session_id, metadata, share_id, utc,
+        share_snapshot_decode, encode_update_change, &ctx, NULL);
+    if (status == ACCOUNT_OK) {
+        return ctx.reply;
+    }
+    json_object_put(ctx.reply);
+    if (ctx.oversized) {
+        return NULL;
+    }
+    return dispatch_error(request->id, account_status_code(status), "Share request failed");
+}
+
 static struct json_object *share_reply(sqlite3 *db, const DispatchRequest *request,
-                                       const WorkerMessage *job, const AccountRequest *metadata) {
+                                       const WorkerMessage *job, const AccountRequest *metadata,
+                                       WorkerMessage *result) {
+    if (request->command == COMMAND_INBOX_LIST) {
+        return inbox_list_reply(db, request, job, metadata);
+    }
+    if (request->command == COMMAND_INBOX_ACK) {
+        return inbox_ack_reply(db, request, job, metadata, result);
+    }
+    if (request->command == COMMAND_SHARE_SAVE) {
+        return share_save_reply(db, request, job, metadata);
+    }
     char place_id[PLACE_UUID_SIZE + 1];
     int64_t expected_version = 0;
     int64_t recipient_ids[SHARE_MAX_RECIPIENTS];
@@ -664,6 +760,9 @@ static struct json_object *share_reply(sqlite3 *db, const DispatchRequest *reque
         &ctx, &current_version);
     json_object_put(ctx.snapshot_obj);
     if (status == ACCOUNT_OK) {
+        result->effect = WORKER_NOTIFY_SHARE;
+        result->notify_count = recipient_count;
+        memcpy(result->notify_user_ids, recipient_ids, recipient_count * sizeof(recipient_ids[0]));
         return ctx.reply;
     }
     json_object_put(ctx.reply);
@@ -673,10 +772,41 @@ static struct json_object *share_reply(sqlite3 *db, const DispatchRequest *reque
     return dispatch_error(request->id, account_status_code(status), "Share request failed");
 }
 
+static bool handle_push_fetch(const WorkerMessage *job, WorkerMessage *result,
+                              AccountWorkerContext *worker) {
+    result->effect = WORKER_PUSH_EVENT;
+    result->identity = job->identity;
+    ShareRow row = {0};
+    bool found = false;
+    const AccountStatus status = share_next_unacked_for_push(
+        worker->db, job->identity.session_id, job->identity.user_id, &row, &found);
+    if (status == ACCOUNT_OK && found) {
+        struct json_object *event = share_tagged_event(&row);
+        size_t size = 0;
+        const char *json = event != NULL
+            ? json_object_to_json_string_length(event, JSON_C_TO_STRING_PLAIN, &size)
+            : NULL;
+        if (json != NULL && size <= FRAME_MAX_SIZE) {
+            result->body = malloc(size);
+            if (result->body != NULL) {
+                memcpy(result->body, json, size);
+                result->body_size = size;
+                result->event_id = row.id;
+            }
+        }
+        json_object_put(event);
+        share_rows_free(&row, 1);
+    }
+    return true;
+}
+
 bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *context) {
+    AccountWorkerContext *worker = context;
+    if (job->kind == WORKER_JOB_PUSH_FETCH) {
+        return handle_push_fetch(job, result, worker);
+    }
     DispatchRequest request = dispatch_request(job->body, job->body_size);
     if (request.command != COMMAND_LOCAL) {
-        AccountWorkerContext *worker = context;
         const AccountRequest metadata = {
             .connection_id = job->connection_id,
             .user_id = job->identity.user_id,
@@ -689,7 +819,7 @@ bool handle_account_job(const WorkerMessage *job, WorkerMessage *result, void *c
         } else if (friend_command(request.command)) {
             request.response = friend_reply(worker->db, &request, job, &metadata);
         } else if (share_command(request.command)) {
-            request.response = share_reply(worker->db, &request, job, &metadata);
+            request.response = share_reply(worker->db, &request, job, &metadata, result);
         } else if (request.command == COMMAND_REGISTER || request.command == COMMAND_ME) {
             request.response = account_reply(worker->db, &request, job, &metadata);
         } else {

@@ -11,6 +11,7 @@
 struct TxFrame {
     TxFrame *next;
     size_t size;
+    int64_t event_id;
     unsigned char bytes[];
 };
 
@@ -35,6 +36,10 @@ int64_t connection_deadline(const Connection *client) {
         (nearest == 0 || client->auth_deadline < nearest)) {
         nearest = client->auth_deadline;
     }
+    if (client->pending_event_id > 0 && client->event_ack_deadline != 0 &&
+        (nearest == 0 || client->event_ack_deadline < nearest)) {
+        nearest = client->event_ack_deadline;
+    }
     return nearest;
 }
 
@@ -50,6 +55,11 @@ bool connection_expired(const Connection *client, int64_t now) {
     if ((client->user_id == 0 || client->auth_job_active) &&
         client->auth_deadline != 0 && now >= client->auth_deadline) {
         fprintf(stderr, "Auth timeout on fd %d\n", client->fd);
+        return true;
+    }
+    if (client->pending_event_id > 0 && client->event_ack_deadline != 0 &&
+        now >= client->event_ack_deadline) {
+        fprintf(stderr, "Event ACK timeout on fd %d\n", client->fd);
         return true;
     }
     return false;
@@ -76,7 +86,8 @@ void connection_close(Connection *client) {
     *client = (Connection){.fd = -1};
 }
 
-bool connection_queue_frame(Connection *client, const char *body, size_t body_size, int64_t now) {
+static bool queue_frame(Connection *client, int64_t event_id, const char *body,
+                        size_t body_size, int64_t now) {
     unsigned char header[FRAME_HEADER_SIZE];
     if (!frame_encode_header(body_size, header)) {
         return false;
@@ -94,6 +105,7 @@ bool connection_queue_frame(Connection *client, const char *body, size_t body_si
     }
     frame->next = NULL;
     frame->size = wire_size;
+    frame->event_id = event_id;
     memcpy(frame->bytes, header, FRAME_HEADER_SIZE);
     memcpy(frame->bytes + FRAME_HEADER_SIZE, body, body_size);
     if (client->tx_last == NULL) {
@@ -104,6 +116,20 @@ bool connection_queue_frame(Connection *client, const char *body, size_t body_si
     }
     client->tx_last = frame;
     client->tx_bytes += allocation;
+    return true;
+}
+
+bool connection_queue_frame(Connection *client, const char *body, size_t body_size, int64_t now) {
+    return queue_frame(client, 0, body, body_size, now);
+}
+
+bool connection_queue_event(Connection *client, int64_t event_id, const char *body,
+                            size_t body_size, int64_t now) {
+    if (event_id < 1 || !queue_frame(client, event_id, body, body_size, now)) {
+        return false;
+    }
+    client->pending_event_id = event_id;
+    client->event_ack_deadline = 0;
     return true;
 }
 
@@ -202,7 +228,12 @@ static bool write_frames(Connection *client, int64_t now, bool hung_up) {
         quota -= (size_t)sent;
         client->tx_deadline = now + TX_TIMEOUT_MS;
         if (client->tx_offset == frame->size) {
+            const int64_t sent_event_id = frame->event_id;
             drop_sent_frame(client);
+            // Bắt đầu đếm 15 giây chờ ACK ngay sau khi gửi hết toàn bộ frame event.
+            if (sent_event_id > 0 && client->pending_event_id == sent_event_id) {
+                client->event_ack_deadline = now + EVENT_ACK_TIMEOUT_MS;
+            }
         }
     }
     return true;

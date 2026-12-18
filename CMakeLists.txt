@@ -245,4 +245,8 @@ if(BUILD_TESTING)
     add_test(NAME share.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/share_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(share.tcp PROPERTIES LABELS w3 TIMEOUT 30)
+
+    add_test(NAME inbox_push.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/inbox_push_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(inbox_push.tcp PROPERTIES LABELS w3 TIMEOUT 60)
 endif()
