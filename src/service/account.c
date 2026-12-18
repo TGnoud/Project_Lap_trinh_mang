@@ -3,68 +3,16 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
-#include <stdio.h>
 #include <string.h>
 #include <time.h>
-
-const char *account_status_code(AccountStatus status) {
-    static const char *const codes[] = {
-        [ACCOUNT_OK] = "OK",
-        [ACCOUNT_INVALID_PAYLOAD] = "VALIDATION_ERROR",
-        [ACCOUNT_AUTH_REQUIRED] = "AUTH_REQUIRED",
-        [ACCOUNT_INVALID_STATE] = "INVALID_STATE",
-        [ACCOUNT_USER_EXISTS] = "USER_EXISTS",
-        [ACCOUNT_NOT_FOUND] = "NOT_FOUND",
-        [ACCOUNT_ID_CONFLICT] = "ID_CONFLICT",
-        [ACCOUNT_CONFLICT] = "CONFLICT",
-        [ACCOUNT_REQUEST_PENDING] = "REQUEST_PENDING",
-        [ACCOUNT_ALREADY_FRIENDS] = "ALREADY_FRIENDS",
-        [ACCOUNT_INVALID_TRANSITION] = "INVALID_TRANSITION",
-        [ACCOUNT_NOT_FRIENDS] = "NOT_FRIENDS",
-        [ACCOUNT_DB_BUSY] = "DB_BUSY",
-        [ACCOUNT_INTERNAL_ERROR] = "INTERNAL_ERROR",
-        [ACCOUNT_INVALID_CREDENTIALS] = "INVALID_CREDENTIALS",
-        [ACCOUNT_SESSION_EXPIRED] = "SESSION_EXPIRED",
-        [ACCOUNT_SESSION_REVOKED] = "SESSION_REVOKED",
-        [ACCOUNT_RATE_LIMITED] = "RATE_LIMITED",
-    };
-    return codes[status];
-}
-
-bool account_format_utc(time_t now, char timestamp[ACCOUNT_UTC_SIZE]) {
-    struct tm utc;
-    return now != (time_t)-1 && gmtime_r(&now, &utc) != NULL &&
-           strftime(timestamp, ACCOUNT_UTC_SIZE, "%Y-%m-%dT%H:%M:%SZ", &utc) == ACCOUNT_UTC_SIZE - 1;
-}
 
 static bool utc_now(char timestamp[ACCOUNT_UTC_SIZE]) {
     return account_format_utc(time(NULL), timestamp);
 }
 
-static bool valid_username(const char *username, size_t size) {
-    if (size < 3 || size > ACCOUNT_USERNAME_MAX) {
-        return false;
-    }
-    for (size_t i = 0; i < size; ++i) {
-        const char byte = username[i];
-        if (!((byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '_')) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool account_valid_username(const char *username, size_t size) {
-    return valid_username(username, size);
-}
-
-bool account_valid_credentials(const char *username, size_t username_size, size_t password_size) {
-    return valid_username(username, username_size) && password_size >= 8 && password_size <= 128;
-}
-
 bool account_derive_hash(const char *password, size_t size, const unsigned char salt[ACCOUNT_SALT_SIZE],
                          int iterations, unsigned char hash[ACCOUNT_HASH_SIZE]) {
-    return size >= 8 && size <= 128 &&
+    return size >= ACCOUNT_PASSWORD_MIN && size <= ACCOUNT_PASSWORD_MAX &&
            PKCS5_PBKDF2_HMAC(password, (int)size, salt, ACCOUNT_SALT_SIZE, iterations,
                              EVP_sha256(), ACCOUNT_HASH_SIZE, hash) == 1;
 }
@@ -73,33 +21,6 @@ bool account_hash_password(const char *password, size_t size,
                            const unsigned char salt[ACCOUNT_SALT_SIZE],
                            unsigned char hash[ACCOUNT_HASH_SIZE]) {
     return account_derive_hash(password, size, salt, ACCOUNT_KDF_ITERATIONS, hash);
-}
-
-AccountStatus account_storage_error(DbStatus status) {
-    return status == DB_BUSY ? ACCOUNT_DB_BUSY : ACCOUNT_INTERNAL_ERROR;
-}
-
-static AccountStatus audit_failure(DbStatus status) {
-    fputs("Account audit write failed\n", stderr);
-    return account_storage_error(status);
-}
-
-AccountStatus account_audit_success(sqlite3 *db, const AccountRequest *request, const char *utc) {
-    const DbStatus status = account_insert_audit(db, request, utc, account_status_code(ACCOUNT_OK));
-    return status == DB_OK ? ACCOUNT_OK : audit_failure(status);
-}
-
-AccountStatus account_reject(sqlite3 *db, const AccountRequest *request, AccountStatus status) {
-    char utc[ACCOUNT_UTC_SIZE];
-    if (!utc_now(utc)) {
-        fputs("Account audit time unavailable\n", stderr);
-    } else {
-        const DbStatus audit = account_insert_audit(db, request, utc, account_status_code(status));
-        if (audit != DB_OK) {
-            audit_failure(audit);
-        }
-    }
-    return status;
 }
 
 static AccountStatus store_registration(sqlite3 *db, const AccountRequest *request,

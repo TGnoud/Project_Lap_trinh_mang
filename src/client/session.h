@@ -11,6 +11,7 @@
 
 enum {
     CLIENT_REQUEST_TIMEOUT_MS = 5000,
+    CLIENT_AUTH_TIMEOUT_MS = 45000,
     CLIENT_TOKEN_SIZE = 64,
     CLIENT_STDIN_BUFFER_SIZE = 8192,
 };
@@ -44,6 +45,11 @@ typedef struct {
     void *connect_ctx;
     int sync_interval_ms;
     int request_timeout_ms;
+    int auth_timeout_ms;
+
+    int stdin_orig_flags;
+    bool stdin_flags_saved;
+    bool stdin_discarding;
 
     bool running;
     bool stdin_eof;

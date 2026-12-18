@@ -1,4 +1,5 @@
 #include "protocol/frame.h"
+#include "common/secure_zero.h"
 
 #include <arpa/inet.h>
 #include <json-c/json.h>
@@ -195,6 +196,7 @@ bool frame_at_boundary(const FrameReader *reader) {
 }
 
 void frame_reset(FrameReader *reader) {
+    secure_zero(reader->body, reader->body_size);
     free(reader->body);
     *reader = (FrameReader){0};
 }

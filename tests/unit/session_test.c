@@ -61,6 +61,11 @@ static void test_limits(void) {
     }
     assert(!auth_rate_allowed(&saturated, NULL, AUTH_RATE_SLOTS + 1, AUTH_RATE_SLOTS));
     assert(auth_rate_allowed(&saturated, NULL, AUTH_RATE_SLOTS + 1, AUTH_RATE_WINDOW_MS + 1));
+
+    // Username vượt quá ACCOUNT_USERNAME_MAX phải bị bỏ qua an toàn, không tràn bộ đệm.
+    AuthRate guarded = {0};
+    auth_rate_record(&guarded, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 9, 10);
+    assert(guarded.users[0].count == 0);
 }
 
 static void test_rng_failure(void) {

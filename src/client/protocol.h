@@ -34,7 +34,8 @@ bool client_normalize_uuid(const char *text, char out[CLIENT_UUID_SIZE + 1]);
 bool client_build_request(const char *request_id, const char *command,
                           struct json_object *payload, char **out_json, size_t *out_size);
 
-/* Single demux reader classifying server frames by type (response vs event). */
+/* Single demux reader classifying server frames by type (response vs event).
+ * Expects body already validated as strict UTF-8 JSON object by FrameReader. */
 bool client_parse_frame(const char *body, size_t body_size, ClientFrame *out);
 void client_frame_release(ClientFrame *frame);
 

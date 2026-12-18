@@ -1,8 +1,8 @@
 #ifndef PLACES_PROTOCOL_PLACE_H
 #define PLACES_PROTOCOL_PLACE_H
 
+#include "common/types.h"
 #include "protocol/dispatcher.h"
-#include "service/place.h"
 
 enum { PLACE_PAGE_BODY_MAX = 60 * 1024 };
 

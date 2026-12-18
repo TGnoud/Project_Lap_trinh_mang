@@ -36,13 +36,27 @@ find_package(json-c CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
+add_library(place_common STATIC
+    src/common/secure_zero.c
+    src/common/types.c)
+target_include_directories(place_common PUBLIC src)
+target_link_libraries(place_common PUBLIC place_build_options)
+
 add_library(place_frame STATIC src/protocol/frame.c)
 target_include_directories(place_frame PUBLIC src)
-target_link_libraries(place_frame PUBLIC place_build_options PRIVATE json-c::json-c)
+target_link_libraries(place_frame PUBLIC place_build_options place_common PRIVATE json-c::json-c)
 
 add_library(place_dispatcher STATIC src/protocol/dispatcher.c)
 target_include_directories(place_dispatcher PUBLIC src)
-target_link_libraries(place_dispatcher PUBLIC place_build_options json-c::json-c)
+target_link_libraries(place_dispatcher PUBLIC place_build_options place_frame json-c::json-c)
+
+add_library(place_protocol STATIC
+    src/protocol/account.c
+    src/protocol/place.c
+    src/protocol/friend.c
+    src/protocol/share.c)
+target_include_directories(place_protocol PUBLIC src)
+target_link_libraries(place_protocol PUBLIC place_dispatcher place_common json-c::json-c)
 
 add_library(place_config STATIC src/config.c)
 target_include_directories(place_config PUBLIC src)
@@ -55,7 +69,7 @@ add_library(place_transport STATIC
     src/transport/poll_server.c
     src/transport/worker.c)
 target_include_directories(place_transport PUBLIC src)
-target_link_libraries(place_transport PUBLIC place_build_options place_frame Threads::Threads)
+target_link_libraries(place_transport PUBLIC place_build_options place_frame place_common Threads::Threads)
 
 add_library(place_repository STATIC
     src/repository/db.c src/repository/account.c src/repository/session.c src/repository/place.c
@@ -63,16 +77,20 @@ add_library(place_repository STATIC
 target_include_directories(place_repository PUBLIC src)
 target_compile_definitions(place_repository PUBLIC
     PLACES_MIGRATIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/migrations")
-target_link_libraries(place_repository PUBLIC place_build_options SQLite::SQLite3)
+target_link_libraries(place_repository PUBLIC place_build_options place_common SQLite::SQLite3)
 
-add_library(place_account STATIC
-    src/service/account.c src/service/session.c src/service/auth_rate.c src/service/place.c
-    src/service/friend.c src/service/share.c src/protocol/place.c src/protocol/friend.c
-    src/protocol/share.c src/server/account_dispatch.c)
-target_link_libraries(place_account PUBLIC place_repository place_transport place_dispatcher OpenSSL::Crypto)
+add_library(place_service STATIC
+    src/service/audit.c src/service/account.c src/service/session.c src/service/auth_rate.c
+    src/service/place.c src/service/friend.c src/service/share.c)
+target_include_directories(place_service PUBLIC src)
+target_link_libraries(place_service PUBLIC place_repository OpenSSL::Crypto)
+
+add_library(place_server_dispatch STATIC src/server/account_dispatch.c)
+target_include_directories(place_server_dispatch PUBLIC src)
+target_link_libraries(place_server_dispatch PUBLIC place_service place_protocol place_transport)
 
 add_executable(place_server src/server/main.c)
-target_link_libraries(place_server PRIVATE place_config place_account)
+target_link_libraries(place_server PRIVATE place_config place_server_dispatch)
 
 add_library(place_client STATIC
     src/client/cache.c
@@ -167,7 +185,7 @@ if(BUILD_TESTING)
     set_tests_properties(db.unit PROPERTIES LABELS "w1;unit" TIMEOUT 10)
 
     add_executable(place_account_test tests/unit/account_test.c)
-    target_link_libraries(place_account_test PRIVATE place_account)
+    target_link_libraries(place_account_test PRIVATE place_server_dispatch)
     target_link_options(place_account_test PRIVATE -Wl,--wrap=RAND_bytes)
     add_test(NAME account.unit COMMAND place_account_test)
     set_tests_properties(account.unit PROPERTIES LABELS "w2;unit" TIMEOUT 15)
@@ -177,7 +195,7 @@ if(BUILD_TESTING)
     set_tests_properties(account.tcp PROPERTIES LABELS w2 TIMEOUT 45)
 
     add_executable(place_session_test tests/unit/session_test.c)
-    target_link_libraries(place_session_test PRIVATE place_account)
+    target_link_libraries(place_session_test PRIVATE place_service place_transport)
     target_link_options(place_session_test PRIVATE -Wl,--wrap=RAND_bytes)
     add_test(NAME session.unit COMMAND place_session_test)
     set_tests_properties(session.unit PROPERTIES LABELS "w2;unit" TIMEOUT 15)
@@ -187,7 +205,7 @@ if(BUILD_TESTING)
     set_tests_properties(session.tcp PROPERTIES LABELS w2 TIMEOUT 120)
 
     add_executable(place_place_test tests/unit/place_test.c)
-    target_link_libraries(place_place_test PRIVATE place_account)
+    target_link_libraries(place_place_test PRIVATE place_service place_protocol)
     add_test(NAME place.unit COMMAND place_place_test)
     set_tests_properties(place.unit PROPERTIES LABELS "w2;unit" TIMEOUT 15)
 
@@ -211,7 +229,7 @@ if(BUILD_TESTING)
     set_tests_properties(cli.e2e PROPERTIES LABELS w2 TIMEOUT 60)
 
     add_executable(place_friend_test tests/unit/friend_test.c)
-    target_link_libraries(place_friend_test PRIVATE place_account)
+    target_link_libraries(place_friend_test PRIVATE place_service place_protocol)
     add_test(NAME friend.unit COMMAND place_friend_test)
     set_tests_properties(friend.unit PROPERTIES LABELS "w3;unit" TIMEOUT 15)
 
@@ -220,7 +238,7 @@ if(BUILD_TESTING)
     set_tests_properties(friend.tcp PROPERTIES LABELS w3 TIMEOUT 30)
 
     add_executable(place_share_test tests/unit/share_test.c)
-    target_link_libraries(place_share_test PRIVATE place_account)
+    target_link_libraries(place_share_test PRIVATE place_service place_protocol)
     add_test(NAME share.unit COMMAND place_share_test)
     set_tests_properties(share.unit PROPERTIES LABELS "w3;unit" TIMEOUT 15)
 

@@ -86,6 +86,8 @@ int db_user_version(sqlite3 *db, int *version) {
     return result;
 }
 
+enum { DB_MAX_MIGRATION_BYTES = 1024 * 1024 };
+
 // Đọc toàn bộ tệp SQL bằng stdio như bài 1-Chap1/lab07_file_stdio.c.
 static char *read_sql_file(const char *path) {
     FILE *file = fopen(path, "rb");
@@ -98,7 +100,7 @@ static char *read_sql_file(const char *path) {
         return NULL;
     }
     const long length = ftell(file);
-    if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
+    if (length < 0 || length > DB_MAX_MIGRATION_BYTES || fseek(file, 0, SEEK_SET) != 0) {
         fclose(file);
         return NULL;
     }
@@ -146,7 +148,8 @@ DbStatus db_migrate(sqlite3 *db, const char *migrations_dir) {
         }
         if (status == DB_OK) {
             status = db_commit(db);
-        } else {
+        }
+        if (status != DB_OK) {
             db_rollback(db);
         }
     }

@@ -4,46 +4,12 @@
 #include <stdio.h>
 #include <string.h>
 
-bool place_normalize_uuid(const char *text, size_t size, char output[PLACE_UUID_SIZE + 1]) {
-    if (size != PLACE_UUID_SIZE) {
-        return false;
-    }
-    for (size_t i = 0; i < size; ++i) {
-        char c = text[i];
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != '-') {
-                return false;
-            }
-        } else {
-            if (c >= 'A' && c <= 'F') {
-                c = (char)(c - 'A' + 'a');
-            }
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-                return false;
-            }
-        }
-        output[i] = c;
-    }
-    output[size] = '\0';
-    return true;
-}
-
-bool place_valid_category(const char *category) {
-    static const char *const names[] = {"FOOD", "COFFEE", "CINEMA", "FASHION", "OTHER"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        if (strcmp(category, names[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool place_valid_source(const char *source_type) {
-    return strcmp(source_type, "OWN") == 0 || strcmp(source_type, "SHARED") == 0;
-}
-
 AccountStatus place_read(sqlite3 *db, int64_t session_id, int64_t owner, const char *id,
                          const PlaceFilter *filter, PlaceRow *rows, size_t *count) {
+    *count = 0;
+    if (id == NULL && (filter == NULL || filter->limit < 1 || filter->limit > PLACE_MAX_LIMIT)) {
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
     const AccountStatus session = session_check(db, session_id, owner);
     if (session != ACCOUNT_OK) {
         return session;
@@ -83,13 +49,18 @@ static AccountStatus begin_owned_cas(sqlite3 *db, int64_t session_id, const Acco
                                      const char *id, int64_t expected_version, PlaceRow *row,
                                      int64_t *current_version) {
     *current_version = 0;
-    const AccountStatus session = session_check(db, session_id, request->user_id);
-    if (session != ACCOUNT_OK) {
-        return account_reject(db, request, session);
+    if (session_id <= 0 || request->user_id <= 0) {
+        return account_reject(db, request, ACCOUNT_AUTH_REQUIRED);
     }
     DbStatus status = db_begin_immediate(db);
     if (status != DB_OK) {
         return account_reject(db, request, account_storage_error(status));
+    }
+    // Kiểm phiên ngay bên trong BEGIN IMMEDIATE để tránh cửa sổ race với AUTH.LOGOUT.
+    const AccountStatus session = session_check(db, session_id, request->user_id);
+    if (session != ACCOUNT_OK) {
+        db_rollback(db);
+        return account_reject(db, request, session);
     }
     size_t count = 0;
     // Đọc trong BEGIN IMMEDIATE để kiểm tra phiên bản CAS nối tiếp nhau theo owner.
@@ -110,35 +81,55 @@ static AccountStatus begin_owned_cas(sqlite3 *db, int64_t session_id, const Acco
     return ACCOUNT_OK;
 }
 
-static void apply_patch(PlaceRow *row, const PlacePatch *patch, const char *utc) {
+static bool apply_patch(PlaceRow *row, const PlacePatch *patch, const char *utc) {
+    if (patch == NULL) {
+        return false;
+    }
     if (patch->has_name) {
+        if (patch->name_size <= 0 || patch->name_size > PLACE_NAME_MAX) {
+            return false;
+        }
         memcpy(row->name, patch->name, (size_t)patch->name_size + 1);
         row->name_size = patch->name_size;
     }
     if (patch->has_address) {
+        if (patch->address_size <= 0 || patch->address_size > PLACE_ADDRESS_MAX) {
+            return false;
+        }
         memcpy(row->address, patch->address, (size_t)patch->address_size + 1);
         row->address_size = patch->address_size;
     }
     if (patch->has_category) {
+        if (!place_valid_category(patch->category)) {
+            return false;
+        }
         memcpy(row->category, patch->category, sizeof(row->category));
     }
     if (patch->has_note) {
+        if (patch->note_size < 0 || patch->note_size > PLACE_NOTE_MAX) {
+            return false;
+        }
         memcpy(row->note, patch->note, (size_t)patch->note_size + 1);
         row->note_size = patch->note_size;
     }
     ++row->version;
     snprintf(row->updated_at, sizeof(row->updated_at), "%s", utc);
+    return true;
 }
 
 AccountStatus place_create(sqlite3 *db, int64_t session_id, const AccountRequest *request,
                            const PlaceRow *row, const char *change_payload, int change_size) {
-    const AccountStatus session = session_check(db, session_id, request->user_id);
-    if (session != ACCOUNT_OK) {
-        return account_reject(db, request, session);
+    if (session_id <= 0 || request->user_id <= 0) {
+        return account_reject(db, request, ACCOUNT_AUTH_REQUIRED);
     }
     DbStatus status = db_begin_immediate(db);
     if (status != DB_OK) {
         return account_reject(db, request, account_storage_error(status));
+    }
+    const AccountStatus session = session_check(db, session_id, request->user_id);
+    if (session != ACCOUNT_OK) {
+        db_rollback(db);
+        return account_reject(db, request, session);
     }
     status = place_insert_own(db, request->user_id, row);
     if (status != DB_OK) {
@@ -160,7 +151,10 @@ AccountStatus place_update(sqlite3 *db, int64_t session_id, const AccountRequest
     if (gate != ACCOUNT_OK) {
         return gate;
     }
-    apply_patch(&row, patch, utc);
+    if (!apply_patch(&row, patch, utc)) {
+        db_rollback(db);
+        return account_reject(db, request, ACCOUNT_INVALID_PAYLOAD);
+    }
     const DbStatus write = place_update_cas(db, request->user_id, &row, expected_version);
     if (write != DB_OK) {
         db_rollback(db);
@@ -207,6 +201,9 @@ AccountStatus place_delete(sqlite3 *db, int64_t session_id, const AccountRequest
 AccountStatus place_sync(sqlite3 *db, int64_t session_id, int64_t owner, int64_t cursor,
                          int limit, PlaceChangeRow *rows, size_t *count) {
     *count = 0;
+    if (limit < 1 || limit > PLACE_MAX_LIMIT) {
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
     const AccountStatus session = session_check(db, session_id, owner);
     if (session != ACCOUNT_OK) {
         return session;

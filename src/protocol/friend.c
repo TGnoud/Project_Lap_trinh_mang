@@ -32,8 +32,11 @@ static bool positive_id(struct json_object *value, int64_t *out) {
 }
 
 static bool limit_value(struct json_object *value, int *limit) {
+    if (!json_object_is_type(value, json_type_int)) {
+        return false;
+    }
     const int64_t parsed = json_object_get_int64(value);
-    if (!json_object_is_type(value, json_type_int) || parsed < 1 || parsed > FRIEND_MAX_LIMIT) {
+    if (parsed < 1 || parsed > FRIEND_MAX_LIMIT) {
         return false;
     }
     *limit = (int)parsed;

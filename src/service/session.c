@@ -132,11 +132,18 @@ AccountStatus session_login(sqlite3 *db, const AccountRequest *request, const ch
     }
     const DbStatus begin = db_begin_immediate(db);
     if (begin != DB_OK) {
+        OPENSSL_cleanse(digest, sizeof(digest));
+        OPENSSL_cleanse(token, SESSION_TOKEN_SIZE + 1);
         return account_storage_error(begin);
     }
     AccountRequest audit = *request;
     audit.user_id = session->user_id;
-    return finish_mutation(db, &audit, utc, session_insert(db, session, digest, utc));
+    const AccountStatus result = finish_mutation(db, &audit, utc, session_insert(db, session, digest, utc));
+    OPENSSL_cleanse(digest, sizeof(digest));
+    if (result != ACCOUNT_OK) {
+        OPENSSL_cleanse(token, SESSION_TOKEN_SIZE + 1);
+    }
+    return result;
 }
 
 AccountStatus session_resume(sqlite3 *db, const AccountRequest *request, const unsigned char *digest,

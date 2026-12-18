@@ -78,23 +78,23 @@ const ClientPlace *client_cache_find(const ClientCache *cache, const char *place
     return NULL;
 }
 
-bool client_cache_mark_event_seen(ClientCache *cache, int64_t event_id) {
+ClientEventSeenStatus client_cache_mark_event_seen(ClientCache *cache, int64_t event_id) {
     for (size_t i = 0; i < cache->seen_count; ++i) {
         if (cache->seen_events[i] == event_id) {
-            return false;
+            return CLIENT_EVENT_DUPLICATE;
         }
     }
     if (cache->seen_count == cache->seen_capacity) {
         const size_t next_cap = cache->seen_capacity == 0 ? 16 : cache->seen_capacity * 2;
         int64_t *grown = realloc(cache->seen_events, next_cap * sizeof(*grown));
         if (grown == NULL) {
-            return false;
+            return CLIENT_EVENT_OOM;
         }
         cache->seen_events = grown;
         cache->seen_capacity = next_cap;
     }
     cache->seen_events[cache->seen_count++] = event_id;
-    return true;
+    return CLIENT_EVENT_NEW;
 }
 
 void client_cache_print_place(const ClientPlace *place, bool stale, FILE *out) {

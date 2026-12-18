@@ -1,4 +1,5 @@
 #include "protocol/place.h"
+#include "service/place.h"
 
 #include <json-c/json.h>
 #include <stdio.h>
@@ -688,6 +689,38 @@ static void test_sync_storage_and_budget(void) {
 
     assert(db_open(":memory:", &db) == 0);
     assert(place_select_changes(db, 1, 0, 10, rows, &count) == DB_ERROR && count == 0);
+    assert(place_select_changes(db, 1, 0, 0, rows, &count) == DB_ERROR && count == 0);
+    assert(place_sync(db, 1, 1, 0, 0, rows, &count) == ACCOUNT_INVALID_PAYLOAD);
+    PlaceRow page_rows[2];
+    const PlaceFilter bad_filter = {.limit = 0};
+    assert(place_select_page(db, 1, &bad_filter, page_rows, &count) == DB_ERROR);
+    assert(place_read(db, 1, 1, NULL, &bad_filter, page_rows, &count) == ACCOUNT_INVALID_PAYLOAD);
+    db_close(db);
+
+    // Kiểm tra phòng thủ apply_patch khi gọi trực tiếp service/place với tham số bất hợp lệ.
+    assert(db_open(":memory:", &db) == 0 && db_migrate(db, NULL) == DB_OK);
+    assert(db_exec(db, "INSERT INTO users(id,username,password_salt,password_hash,kdf_iterations,created_at)"
+                       " VALUES(1,'alice',X'01',X'02',1,'2026-12-01T00:00:00Z');"
+                       "INSERT INTO sessions(id,user_id,token_hash,created_at,expires_at)"
+                       " VALUES(1,1,X'03','2026-12-01T00:00:00Z','2099-01-01T00:00:00Z');"
+                       "INSERT INTO places(id,owner_id,name,address,category,note,version,created_at,updated_at,source_type)"
+                       " VALUES('a0000000-0000-4000-8000-000000000001',1,'A','B','FOOD','',1,'t','t','OWN');") == DB_OK);
+    const AccountRequest upd_req = {.connection_id = 1, .user_id = 1, .action = "PLACE.UPDATE"};
+    int64_t cur_ver = 0;
+    assert(place_update(db, 1, &upd_req, FIRST, 1, NULL, "2026-12-19T00:00:00Z",
+                        NULL, NULL, NULL, &cur_ver) == ACCOUNT_INVALID_PAYLOAD);
+    const PlacePatch bad_patches[] = {
+        {.has_name = true, .name_size = 0},
+        {.has_address = true, .address_size = 0},
+        {.has_category = true, .category = "BAD"},
+        {.has_note = true, .note_size = -1},
+    };
+    for (size_t i = 0; i < sizeof(bad_patches) / sizeof(bad_patches[0]); ++i) {
+        assert(place_update(db, 1, &upd_req, FIRST, 1, &bad_patches[i], "2026-12-19T00:00:00Z",
+                            NULL, NULL, NULL, &cur_ver) == ACCOUNT_INVALID_PAYLOAD);
+    }
+    assert(!place_valid_category(NULL));
+    assert(!place_valid_source(NULL));
     db_close(db);
 }
 

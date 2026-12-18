@@ -1,5 +1,3 @@
-#define _GNU_SOURCE
-
 #include "client/session.h"
 #include "config.h"
 #include "transport/frame_io.h"
@@ -9,14 +7,12 @@
 #include <json-c/json.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 enum { PING_TIMEOUT_MS = 5000 };
 
 static const char PING_REQUEST[] =
     "{\"v\":1,\"type\":\"request\",\"request_id\":\"r1\",\"command\":\"PING\",\"payload\":{}}";
-static const char UTC_FORMAT[] = "%Y-%m-%dT%H:%M:%SZ";
 
 static const char *get_string(struct json_object *object, const char *key) {
     struct json_object *value = json_object_object_get(object, key);
@@ -27,20 +23,34 @@ static const char *get_string(struct json_object *object, const char *key) {
     return strlen(text) == (size_t)json_object_get_string_len(value) ? text : NULL;
 }
 
+static bool is_leap_year(int year) {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
 static bool valid_server_time(const char *text) {
     if (text == NULL || strlen(text) != 20) {
         return false;
     }
-    struct tm utc = {0};
-    const char *end = strptime(text, UTC_FORMAT, &utc);
-    if (end == NULL || *end != '\0') {
+    if (text[4] != '-' || text[7] != '-' || text[10] != 'T' ||
+        text[13] != ':' || text[16] != ':' || text[19] != 'Z') {
         return false;
     }
-    // Chuẩn hóa cả ngày tháng để loại các giá trị như 30/02.
-    (void)timegm(&utc);
-    char canonical[21];
-    return strftime(canonical, sizeof(canonical), UTC_FORMAT, &utc) == 20 &&
-           strcmp(text, canonical) == 0;
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    char extra = '\0';
+    if (sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2dZ%c",
+               &year, &month, &day, &hour, &minute, &second, &extra) != 6) {
+        return false;
+    }
+    if (year < 1970 || month < 1 || month > 12 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 59) {
+        return false;
+    }
+    static const int days_in_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int max_day = days_in_month[month - 1];
+    if (month == 2 && is_leap_year(year)) {
+        max_day = 29;
+    }
+    return day >= 1 && day <= max_day;
 }
 
 static int show_ping_response(struct json_object *response) {
@@ -105,8 +115,13 @@ static int ping_server(int client) {
     int status;
     if (received == 1) {
         struct json_object *response = json_tokener_parse(input.reader.body);
-        status = show_ping_response(response);
-        json_object_put(response);
+        if (response == NULL) {
+            fputs("Invalid PING response\n", stderr);
+            status = 1;
+        } else {
+            status = show_ping_response(response);
+            json_object_put(response);
+        }
     } else if (received == 0) {
         fputs("Missing PING response\n", stderr);
         status = 1;

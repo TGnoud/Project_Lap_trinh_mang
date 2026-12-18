@@ -48,8 +48,14 @@ bool client_cache_upsert(ClientCache *cache, const ClientPlace *place);
 bool client_cache_remove(ClientCache *cache, const char *place_id);
 const ClientPlace *client_cache_find(const ClientCache *cache, const char *place_id);
 
-/* Returns true if event_id has not been seen before and records it. */
-bool client_cache_mark_event_seen(ClientCache *cache, int64_t event_id);
+typedef enum {
+    CLIENT_EVENT_NEW = 0,
+    CLIENT_EVENT_DUPLICATE,
+    CLIENT_EVENT_OOM,
+} ClientEventSeenStatus;
+
+/* Records event_id if unseen; distinguishes duplicate from allocation failure. */
+ClientEventSeenStatus client_cache_mark_event_seen(ClientCache *cache, int64_t event_id);
 
 void client_cache_print_place(const ClientPlace *place, bool stale, FILE *out);
 size_t client_cache_print_list(const ClientCache *cache, const char *category,

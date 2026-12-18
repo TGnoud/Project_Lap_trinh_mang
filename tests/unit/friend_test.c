@@ -1,4 +1,5 @@
 #include "protocol/friend.h"
+#include "service/friend.h"
 
 #include <json-c/json.h>
 #include <stdio.h>
@@ -423,6 +424,18 @@ static void test_responses_and_budget(void) {
     assert(json_object_get_int64(json_object_object_get(data, "next_cursor")) == 10002);
     json_object_put(resp);
     json_object_put(rid);
+
+    // Kiểm tra phòng thủ giới hạn limit ở tầng service và repository.
+    FriendRequestRow req_rows[2];
+    FriendRow fr_rows[2];
+    size_t out_count = 99;
+    assert(friend_list_requests(NULL, 1, 1, FRIEND_DIR_INCOMING, 0, 0, req_rows, &out_count) ==
+               ACCOUNT_INVALID_PAYLOAD && out_count == 0);
+    assert(friend_list(NULL, 1, 1, 0, FRIEND_MAX_LIMIT + 1, fr_rows, &out_count) ==
+               ACCOUNT_INVALID_PAYLOAD && out_count == 0);
+    assert(friend_select_requests(NULL, 1, FRIEND_DIR_INCOMING, 0, -1, req_rows, &out_count) ==
+           DB_ERROR);
+    assert(friend_select_list(NULL, 1, 0, 0, fr_rows, &out_count) == DB_ERROR);
 }
 
 int main(void) {

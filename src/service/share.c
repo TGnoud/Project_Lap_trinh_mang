@@ -1,5 +1,6 @@
 #include "service/share.h"
 #include "repository/friend.h"
+#include "repository/place.h"
 #include "service/session.h"
 
 #include <stdio.h>
@@ -46,6 +47,9 @@ static DbStatus build_new_share_row(ShareRow *row, int64_t share_id, int64_t sen
     snprintf(row->shared_by, sizeof(row->shared_by), "%s", shared_by);
     snprintf(row->source_place_id, sizeof(row->source_place_id), "%s", place_id);
     snprintf(row->created_at, sizeof(row->created_at), "%s", utc);
+    if (snap_json == NULL || snap_size <= 0) {
+        return DB_ERROR;
+    }
     row->snapshot_json = malloc((size_t)snap_size + 1);
     if (row->snapshot_json == NULL) {
         return DB_ERROR;
@@ -62,13 +66,19 @@ AccountStatus share_tag(sqlite3 *db, int64_t session_id, const AccountRequest *r
                         ShareTagReplyEncoder encode_reply, void *encode_context,
                         int64_t *current_version) {
     *current_version = 0;
-    const AccountStatus session = session_check(db, session_id, request->user_id);
-    if (session != ACCOUNT_OK) {
-        return account_reject(db, request, session);
+    if (recipient_ids == NULL || recipient_count == 0 || recipient_count > SHARE_MAX_RECIPIENTS) {
+        return account_reject(db, request, ACCOUNT_INVALID_PAYLOAD);
+    }
+    if (session_id <= 0 || request->user_id <= 0) {
+        return account_reject(db, request, ACCOUNT_AUTH_REQUIRED);
     }
     DbStatus status = db_begin_immediate(db);
     if (status != DB_OK) {
         return account_reject(db, request, account_storage_error(status));
+    }
+    const AccountStatus session = session_check(db, session_id, request->user_id);
+    if (session != ACCOUNT_OK) {
+        return abort_share(db, request, NULL, 0, session);
     }
 
     PlaceRow place;

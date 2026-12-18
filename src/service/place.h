@@ -4,10 +4,6 @@
 #include "repository/place.h"
 #include "service/account.h"
 
-bool place_normalize_uuid(const char *text, size_t size, char output[PLACE_UUID_SIZE + 1]);
-bool place_valid_category(const char *category);
-bool place_valid_source(const char *source_type);
-
 typedef bool (*PlaceChangeEncoder)(const PlaceRow *row, const char **payload_json,
                                    int *payload_size, void *context);
 

@@ -36,8 +36,11 @@ bool place_list_request(struct json_object *payload, PlaceFilter *filter) {
                 return false;
             }
         } else if (strcmp(key, "limit") == 0) {
+            if (!json_object_is_type(value, json_type_int)) {
+                return false;
+            }
             const int64_t limit = json_object_get_int64(value);
-            if (!json_object_is_type(value, json_type_int) || limit < 1 || limit > PLACE_MAX_LIMIT) {
+            if (limit < 1 || limit > PLACE_MAX_LIMIT) {
                 return false;
             }
             filter->limit = (int)limit;
@@ -242,10 +245,13 @@ static AccountStatus fill_page(struct json_object *page, struct json_object *dat
     struct json_object *last_id = NULL;
     while (emitted < count && emitted < limit) {
         struct json_object *item = place_json(&rows[emitted]);
+        if (item == NULL) {
+            return ACCOUNT_INTERNAL_ERROR;
+        }
         size_t item_size;
         size_t id_size;
         struct json_object *item_id = json_object_object_get(item, "id");
-        if (item == NULL || json_object_to_json_string_length(item, JSON_C_TO_STRING_PLAIN, &item_size) == NULL ||
+        if (json_object_to_json_string_length(item, JSON_C_TO_STRING_PLAIN, &item_size) == NULL ||
             json_object_to_json_string_length(item_id, JSON_C_TO_STRING_PLAIN, &id_size) == NULL) {
             json_object_put(item);
             return ACCOUNT_INTERNAL_ERROR;
@@ -317,9 +323,11 @@ bool place_sync_request(struct json_object *payload, int64_t *cursor, int *limit
             *cursor = parsed;
             has_cursor = true;
         } else if (strcmp(key, "limit") == 0) {
+            if (!json_object_is_type(value, json_type_int)) {
+                return false;
+            }
             const int64_t parsed = json_object_get_int64(value);
-            if (!json_object_is_type(value, json_type_int) || parsed < 1 ||
-                parsed > PLACE_MAX_LIMIT) {
+            if (parsed < 1 || parsed > PLACE_MAX_LIMIT) {
                 return false;
             }
             *limit = (int)parsed;

@@ -181,16 +181,20 @@ DbStatus friend_select_requests(sqlite3 *db, int64_t user_id, FriendDirection di
         "fr.recipient_id=?1 AND fr.status='PENDING' AND fr.id>?2 ORDER BY fr.id ASC LIMIT ?3;";
     static const char outgoing_sql[] = FRIEND_REQUEST_SELECT
         "fr.sender_id=?1 AND fr.status='PENDING' AND fr.id>?2 ORDER BY fr.id ASC LIMIT ?3;";
+    *count = 0;
+    if (limit < 1 || limit > FRIEND_MAX_LIMIT) {
+        return DB_ERROR;
+    }
+    const size_t capacity = (size_t)limit + 1;
     const char *sql = direction == FRIEND_DIR_INCOMING ? incoming_sql : outgoing_sql;
     sqlite3_stmt *stmt = NULL;
-    *count = 0;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc == SQLITE_OK &&
         (rc = sqlite3_bind_int64(stmt, 1, user_id)) == SQLITE_OK &&
         (rc = sqlite3_bind_int64(stmt, 2, after_id)) == SQLITE_OK &&
         (rc = sqlite3_bind_int(stmt, 3, limit + 1)) == SQLITE_OK) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (!read_request_row(stmt, &rows[*count])) {
+            if (*count >= capacity || !read_request_row(stmt, &rows[*count])) {
                 *count = 0;
                 sqlite3_finalize(stmt);
                 return DB_ERROR;
@@ -217,14 +221,23 @@ DbStatus friend_select_list(sqlite3 *db, int64_t user_id, int64_t after_id, int 
         " UNION ALL"
         " SELECT user_low AS friend_id,created_at FROM friendships WHERE user_high=?1 AND user_low>?2"
         ") f JOIN users u ON u.id=f.friend_id ORDER BY f.friend_id ASC LIMIT ?3;";
-    sqlite3_stmt *stmt = NULL;
     *count = 0;
+    if (limit < 1 || limit > FRIEND_MAX_LIMIT) {
+        return DB_ERROR;
+    }
+    const size_t capacity = (size_t)limit + 1;
+    sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc == SQLITE_OK &&
         (rc = sqlite3_bind_int64(stmt, 1, user_id)) == SQLITE_OK &&
         (rc = sqlite3_bind_int64(stmt, 2, after_id)) == SQLITE_OK &&
         (rc = sqlite3_bind_int(stmt, 3, limit + 1)) == SQLITE_OK) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (*count >= capacity) {
+                *count = 0;
+                sqlite3_finalize(stmt);
+                return DB_ERROR;
+            }
             FriendRow *row = &rows[*count];
             *row = (FriendRow){.user_id = sqlite3_column_int64(stmt, 0)};
             if (row->user_id <= 0 ||

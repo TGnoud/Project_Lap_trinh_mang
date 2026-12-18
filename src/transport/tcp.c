@@ -43,6 +43,11 @@ static bool make_address(const char *host, uint16_t port, struct sockaddr_in *ad
         return false;
     }
 
+    memset(address, 0, sizeof(*address));
+    if (result->ai_addrlen != sizeof(*address)) {
+        freeaddrinfo(result);
+        return false;
+    }
     memcpy(address, result->ai_addr, sizeof(*address));
     address->sin_port = htons(port);
     freeaddrinfo(result);
@@ -62,7 +67,11 @@ int open_listener(const char *host, uint16_t port) {
         return -1;
     }
     const int reuse = 1;
-    (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
+        perror("setsockopt");
+        close(listener);
+        return -1;
+    }
     if (bind(listener, (const struct sockaddr *)&address, sizeof(address)) == -1) {
         perror("bind");
         close(listener);

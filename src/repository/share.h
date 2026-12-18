@@ -1,27 +1,8 @@
 #ifndef PLACES_REPOSITORY_SHARE_H
 #define PLACES_REPOSITORY_SHARE_H
 
-#include "repository/account.h"
-#include "repository/place.h"
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
-enum { SHARE_MAX_RECIPIENTS = 20 };
-
-typedef struct {
-    int64_t id;
-    int64_t sender_id;
-    int64_t recipient_id;
-    int64_t source_version;
-    char shared_by[ACCOUNT_USERNAME_MAX + 1];
-    char source_place_id[PLACE_UUID_SIZE + 1];
-    char created_at[40];
-    char acked_at[40];
-    char *snapshot_json;
-    int snapshot_size;
-} ShareRow;
+#include "common/types.h"
+#include "repository/db.h"
 
 void share_rows_free(ShareRow *rows, size_t count);
 DbStatus share_insert(sqlite3 *db, int64_t sender_id, int64_t recipient_id,

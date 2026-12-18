@@ -22,6 +22,7 @@ static bool read_text(sqlite3_stmt *stmt, int column, char *output, size_t capac
 }
 
 static bool read_place(sqlite3_stmt *stmt, PlaceRow *row) {
+    *row = (PlaceRow){0};
     if (!read_text(stmt, 0, row->id, sizeof(row->id), NULL) ||
         strlen(row->id) != PLACE_UUID_SIZE ||
         !read_text(stmt, 1, row->name, sizeof(row->name), &row->name_size) ||
@@ -34,6 +35,9 @@ static bool read_place(sqlite3_stmt *stmt, PlaceRow *row) {
         return false;
     }
     row->version = sqlite3_column_int64(stmt, 5);
+    if (row->version <= 0) {
+        return false;
+    }
     if (strcmp(row->source_type, "SHARED") == 0) {
         row->source_share_id = sqlite3_column_int64(stmt, 10);
         return row->source_share_id > 0 &&
@@ -42,10 +46,10 @@ static bool read_place(sqlite3_stmt *stmt, PlaceRow *row) {
     return true;
 }
 
-static DbStatus read_places(sqlite3_stmt *stmt, PlaceRow *rows, size_t *count) {
+static DbStatus read_places(sqlite3_stmt *stmt, PlaceRow *rows, size_t capacity, size_t *count) {
     int rc;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (!read_place(stmt, &rows[*count])) {
+        if (*count >= capacity || !read_place(stmt, &rows[*count])) {
             return DB_ERROR;
         }
         ++*count;
@@ -59,15 +63,18 @@ DbStatus place_select_page(sqlite3 *db, int64_t owner, const PlaceFilter *filter
         "SELECT " PLACE_COLUMNS " FROM places WHERE owner_id=?1 AND id>?2 AND deleted_at IS NULL"
         " AND (?3 IS NULL OR category=?3) AND (?4 IS NULL OR source_type=?4)"
         " ORDER BY id ASC LIMIT ?5;";
-    sqlite3_stmt *stmt = NULL;
     *count = 0;
+    if (filter == NULL || filter->limit < 1 || filter->limit > PLACE_MAX_LIMIT) {
+        return DB_ERROR;
+    }
+    sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc == SQLITE_OK && (rc = sqlite3_bind_int64(stmt, 1, owner)) == SQLITE_OK &&
         (rc = sqlite3_bind_text(stmt, 2, filter->after_id, -1, SQLITE_STATIC)) == SQLITE_OK &&
         (rc = sqlite3_bind_text(stmt, 3, filter->category, -1, SQLITE_STATIC)) == SQLITE_OK &&
         (rc = sqlite3_bind_text(stmt, 4, filter->source_type, -1, SQLITE_STATIC)) == SQLITE_OK &&
         (rc = sqlite3_bind_int(stmt, 5, filter->limit + 1)) == SQLITE_OK) {
-        const DbStatus status = read_places(stmt, rows, count);
+        const DbStatus status = read_places(stmt, rows, (size_t)filter->limit + 1, count);
         sqlite3_finalize(stmt);
         return status;
     }
@@ -83,7 +90,7 @@ DbStatus place_select_one(sqlite3 *db, int64_t owner, const char *id, PlaceRow *
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc == SQLITE_OK && (rc = sqlite3_bind_int64(stmt, 1, owner)) == SQLITE_OK &&
         (rc = sqlite3_bind_text(stmt, 2, id, -1, SQLITE_STATIC)) == SQLITE_OK) {
-        const DbStatus status = read_places(stmt, row, count);
+        const DbStatus status = read_places(stmt, row, 1, count);
         sqlite3_finalize(stmt);
         return status;
     }
@@ -240,15 +247,19 @@ DbStatus place_select_changes(sqlite3 *db, int64_t owner, int64_t cursor, int li
     static const char sql[] =
         "SELECT seq,place_id,version,op,payload_json,created_at"
         " FROM change_log WHERE owner_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3;";
-    sqlite3_stmt *stmt = NULL;
     *count = 0;
+    if (limit < 1 || limit > PLACE_MAX_LIMIT) {
+        return DB_ERROR;
+    }
+    const size_t capacity = (size_t)limit + 1;
+    sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc == SQLITE_OK &&
         (rc = sqlite3_bind_int64(stmt, 1, owner)) == SQLITE_OK &&
         (rc = sqlite3_bind_int64(stmt, 2, cursor)) == SQLITE_OK &&
         (rc = sqlite3_bind_int(stmt, 3, limit + 1)) == SQLITE_OK) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (!read_change(stmt, &rows[*count])) {
+            if (*count >= capacity || !read_change(stmt, &rows[*count])) {
                 place_changes_free(rows, *count);
                 *count = 0;
                 sqlite3_finalize(stmt);

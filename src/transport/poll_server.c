@@ -293,10 +293,12 @@ int run_poll_server_with_workers(int listener, const char *host, int port,
     server.auth_worker = auth_worker;
     server.dispatch_request = dispatch;
 
+    // Bỏ qua SIGPIPE như bài 4-Chap4/chat_room_server.c và bắt SIGTERM/SIGINT để dừng sạch.
+    signal(SIGPIPE, SIG_IGN);
     stopping = 0;
     struct sigaction action = {.sa_handler = stop_server};
     sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, NULL) < 0) {
+    if (sigaction(SIGTERM, &action, NULL) < 0 || sigaction(SIGINT, &action, NULL) < 0) {
         perror("sigaction");
         return 1;
     }

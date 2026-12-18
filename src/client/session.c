@@ -5,6 +5,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <openssl/crypto.h>
 #include <poll.h>
@@ -34,6 +35,15 @@ static const char *json_str(struct json_object *object, const char *key) {
     return json_object_get_string(value);
 }
 
+static bool json_int64(struct json_object *object, const char *key, int64_t *out) {
+    struct json_object *value = json_object_object_get(object, key);
+    if (!json_object_is_type(value, json_type_int)) {
+        return false;
+    }
+    *out = json_object_get_int64(value);
+    return true;
+}
+
 static char *trim_whitespace(char *text) {
     while (*text != '\0' && isspace((unsigned char)*text)) {
         ++text;
@@ -46,6 +56,9 @@ static char *trim_whitespace(char *text) {
 }
 
 static void clear_tx(ClientSession *session) {
+    if (session->tx_buf != NULL && session->tx_size > 0) {
+        OPENSSL_cleanse(session->tx_buf, session->tx_size);
+    }
     free(session->tx_buf);
     session->tx_buf = NULL;
     session->tx_size = 0;
@@ -75,6 +88,10 @@ static void close_socket(ClientSession *session) {
 
 static bool is_mutation_op(ClientPendingOp op) {
     return op == PENDING_CREATE || op == PENDING_UPDATE || op == PENDING_DELETE;
+}
+
+static bool is_auth_op(ClientPendingOp op) {
+    return op == PENDING_REGISTER || op == PENDING_LOGIN || op == PENDING_RESUME;
 }
 
 static void go_offline(ClientSession *session, const char *reason, bool is_timeout) {
@@ -123,14 +140,27 @@ void client_session_init(ClientSession *session, const char *host, uint16_t port
     session->connect_fn = default_connect;
     session->sync_interval_ms = sync_interval_ms > 0 ? sync_interval_ms : 5000;
     session->request_timeout_ms = CLIENT_REQUEST_TIMEOUT_MS;
+    session->auth_timeout_ms = CLIENT_AUTH_TIMEOUT_MS;
     session->running = true;
     client_cache_init(&session->cache);
     if (stdin_fd >= 0) {
-        (void)set_nonblocking(stdin_fd, 1);
+        const int orig = fcntl(stdin_fd, F_GETFL, 0);
+        if (orig >= 0) {
+            session->stdin_orig_flags = orig;
+            session->stdin_flags_saved = true;
+        }
+        if (set_nonblocking(stdin_fd, 1) < 0) {
+            perror("fcntl");
+        }
     }
 }
 
 void client_session_destroy(ClientSession *session) {
+    if (session->stdin_flags_saved && session->stdin_fd >= 0) {
+        (void)fcntl(session->stdin_fd, F_SETFL, session->stdin_orig_flags);
+        session->stdin_flags_saved = false;
+    }
+    OPENSSL_cleanse(session->stdin_buf, sizeof(session->stdin_buf));
     close_socket(session);
     clear_auth_state(session);
 }
@@ -168,11 +198,15 @@ static bool queue_request(ClientSession *session, ClientPendingOp op, const char
 
     unsigned char *wire = malloc(FRAME_HEADER_SIZE + json_size);
     if (wire == NULL || !frame_encode_header(json_size, wire)) {
+        OPENSSL_cleanse(json, json_size);
         free(wire);
         free(json);
+        fprintf(session->err, "LOCAL_ERROR failed to buffer %s request\n", command);
+        fflush(session->err);
         return false;
     }
     memcpy(wire + FRAME_HEADER_SIZE, json, json_size);
+    OPENSSL_cleanse(json, json_size);
     free(json);
 
     clear_tx(session);
@@ -186,7 +220,8 @@ static bool queue_request(ClientSession *session, ClientPendingOp op, const char
     } else {
         session->pending_place_id[0] = '\0';
     }
-    session->pending_deadline_ms = now + session->request_timeout_ms;
+    const int timeout_ms = is_auth_op(op) ? session->auth_timeout_ms : session->request_timeout_ms;
+    session->pending_deadline_ms = now + timeout_ms;
     return true;
 }
 
@@ -330,9 +365,10 @@ static void handle_update_cmd(ClientSession *session, char *args, int64_t now) {
     if (!ensure_online_for_command(session, true, "update")) {
         return;
     }
-    char *id_tok = strtok(args, " \t");
-    char *ver_tok = strtok(NULL, " \t");
-    char *rest = strtok(NULL, "");
+    char *saveptr = NULL;
+    char *id_tok = strtok_r(args, " \t", &saveptr);
+    char *ver_tok = strtok_r(NULL, " \t", &saveptr);
+    char *rest = strtok_r(NULL, "", &saveptr);
     char uuid[CLIENT_UUID_SIZE + 1];
     int64_t expected_version = 0;
     if (id_tok == NULL || ver_tok == NULL || rest == NULL ||
@@ -391,9 +427,10 @@ static void handle_delete_cmd(ClientSession *session, char *args, int64_t now) {
     if (!ensure_online_for_command(session, true, "delete")) {
         return;
     }
-    char *id_tok = strtok(args, " \t");
-    char *ver_tok = strtok(NULL, " \t");
-    char *extra = strtok(NULL, " \t");
+    char *saveptr = NULL;
+    char *id_tok = strtok_r(args, " \t", &saveptr);
+    char *ver_tok = strtok_r(NULL, " \t", &saveptr);
+    char *extra = strtok_r(NULL, " \t", &saveptr);
     char uuid[CLIENT_UUID_SIZE + 1];
     int64_t expected_version = 0;
     if (id_tok == NULL || ver_tok == NULL || extra != NULL ||
@@ -445,9 +482,10 @@ static void handle_command_line(ClientSession *session, char *line, int64_t now)
         }
     } else if (strcmp(trimmed, "register") == 0 || strcmp(trimmed, "login") == 0) {
         const bool is_login = strcmp(trimmed, "login") == 0;
-        char *user = strtok(args, " \t");
-        char *pass = strtok(NULL, " \t");
-        char *extra = strtok(NULL, " \t");
+        char *saveptr = NULL;
+        char *user = strtok_r(args, " \t", &saveptr);
+        char *pass = strtok_r(NULL, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
         if (user == NULL || pass == NULL || extra != NULL) {
             fprintf(session->err, "USAGE: %s <username> <password>\n", trimmed);
             fflush(session->err);
@@ -486,8 +524,8 @@ static void handle_command_line(ClientSession *session, char *line, int64_t now)
         }
         fprintf(session->out, "RECONNECTED %s:%u\n", session->host, (unsigned)session->port);
         fflush(session->out);
-        if (session->token[0] != '\0') {
-            (void)send_resume(session, now);
+        if (session->token[0] != '\0' && !send_resume(session, now)) {
+            go_offline(session, "resume request failed", false);
         }
     } else if (strcmp(trimmed, "logout") == 0) {
         if (ensure_online_for_command(session, false, "logout")) {
@@ -510,8 +548,9 @@ static void handle_command_line(ClientSession *session, char *line, int64_t now)
             fflush(session->err);
             return;
         }
-        char *first = strtok(args, " \t");
-        char *second = strtok(NULL, " \t");
+        char *saveptr = NULL;
+        char *first = strtok_r(args, " \t", &saveptr);
+        char *second = strtok_r(NULL, " \t", &saveptr);
         const char *category = NULL;
         const char *source = NULL;
         if (first != NULL) {
@@ -651,29 +690,42 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
         const char *server_time = json_str(data, "server_time");
         fprintf(session->out, "PING OK %s\n", server_time != NULL ? server_time : "");
     } else if (op == PENDING_REGISTER) {
-        const int64_t uid = json_object_get_int64(json_object_object_get(data, "user_id"));
+        int64_t uid = 0;
         const char *uname = json_str(data, "username");
-        fprintf(session->out, "REGISTER_OK user_id=%lld username=%s\n",
-                (long long)uid, uname != NULL ? uname : "");
+        if (!json_int64(data, "user_id", &uid) || uname == NULL) {
+            fputs("LOCAL_ERROR invalid REGISTER response\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        fprintf(session->out, "REGISTER_OK user_id=%lld username=%s\n", (long long)uid, uname);
     } else if (op == PENDING_LOGIN) {
-        const int64_t uid = json_object_get_int64(json_object_object_get(data, "user_id"));
+        int64_t uid = 0;
         const char *tok = json_str(data, "token");
         const char *exp = json_str(data, "expires_at");
-        if (tok != NULL && strlen(tok) == CLIENT_TOKEN_SIZE) {
-            memcpy(session->token, tok, CLIENT_TOKEN_SIZE + 1);
-            snprintf(session->expires_at, sizeof(session->expires_at), "%s", exp != NULL ? exp : "");
-            session->authenticated = true;
-            client_cache_bind_user(&session->cache, uid, session->pending_username);
-            session->cache.stale = false;
-            session->sync_needed = true;
-            session->sync_announce = true;
-            fprintf(session->out, "LOGIN_OK user_id=%lld expires_at=%s\n",
-                    (long long)uid, session->expires_at);
+        if (!json_int64(data, "user_id", &uid) || uid <= 0 ||
+            tok == NULL || strlen(tok) != CLIENT_TOKEN_SIZE || exp == NULL) {
+            fputs("LOCAL_ERROR invalid LOGIN response\n", session->err);
+            fflush(session->err);
+            return;
         }
+        memcpy(session->token, tok, CLIENT_TOKEN_SIZE + 1);
+        snprintf(session->expires_at, sizeof(session->expires_at), "%s", exp);
+        session->authenticated = true;
+        client_cache_bind_user(&session->cache, uid, session->pending_username);
+        session->cache.stale = false;
+        session->sync_needed = true;
+        session->sync_announce = true;
+        fprintf(session->out, "LOGIN_OK user_id=%lld expires_at=%s\n",
+                (long long)uid, session->expires_at);
     } else if (op == PENDING_RESUME) {
-        const int64_t uid = json_object_get_int64(json_object_object_get(data, "user_id"));
+        int64_t uid = 0;
         const char *exp = json_str(data, "expires_at");
-        snprintf(session->expires_at, sizeof(session->expires_at), "%s", exp != NULL ? exp : "");
+        if (!json_int64(data, "user_id", &uid) || uid <= 0 || exp == NULL) {
+            fputs("LOCAL_ERROR invalid RESUME response\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        snprintf(session->expires_at, sizeof(session->expires_at), "%s", exp);
         session->authenticated = true;
         client_cache_bind_user(&session->cache, uid, NULL);
         session->cache.stale = false;
@@ -686,11 +738,16 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
         close_socket(session);
         fputs("LOGOUT_OK\n", session->out);
     } else if (op == PENDING_ME) {
-        const int64_t uid = json_object_get_int64(json_object_object_get(data, "user_id"));
+        int64_t uid = 0;
         const char *uname = json_str(data, "username");
         const char *created = json_str(data, "created_at");
+        if (!json_int64(data, "user_id", &uid) || uname == NULL || created == NULL) {
+            fputs("LOCAL_ERROR invalid ME response\n", session->err);
+            fflush(session->err);
+            return;
+        }
         fprintf(session->out, "ME user_id=%lld username=%s created_at=%s\n",
-                (long long)uid, uname != NULL ? uname : "", created != NULL ? created : "");
+                (long long)uid, uname, created);
     } else if (op == PENDING_GET || op == PENDING_CREATE || op == PENDING_UPDATE ||
                op == PENDING_CONFLICT_RELOAD) {
         ClientPlace place;
@@ -707,13 +764,16 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
         }
     } else if (op == PENDING_DELETE) {
         const char *pid = json_str(data, "place_id");
-        const int64_t ver = json_object_get_int64(json_object_object_get(data, "version"));
+        int64_t ver = 0;
         const char *del_at = json_str(data, "deleted_at");
-        if (pid != NULL) {
-            (void)client_cache_remove(&session->cache, pid);
+        if (pid == NULL || !json_int64(data, "version", &ver) || del_at == NULL) {
+            fputs("LOCAL_ERROR invalid DELETE response\n", session->err);
+            fflush(session->err);
+            return;
         }
+        (void)client_cache_remove(&session->cache, pid);
         fprintf(session->out, "DELETE_OK place_id=%s version=%lld deleted_at=%s\n",
-                pid != NULL ? pid : "", (long long)ver, del_at != NULL ? del_at : "");
+                pid, (long long)ver, del_at);
     } else if (op == PENDING_SYNC) {
         handle_sync_response(session, data, now);
     }
@@ -728,11 +788,15 @@ static void handle_server_frame(ClientSession *session, const char *body, size_t
         return;
     }
     if (frame.kind == CLIENT_FRAME_EVENT) {
-        if (client_cache_mark_event_seen(&session->cache, frame.event_id)) {
+        const ClientEventSeenStatus seen = client_cache_mark_event_seen(&session->cache, frame.event_id);
+        if (seen == CLIENT_EVENT_NEW) {
             const char *payload = json_object_to_json_string_ext(frame.data, JSON_C_TO_STRING_PLAIN);
             fprintf(session->out, "EVENT %s id=%lld data=%s\n",
                     frame.event_name, (long long)frame.event_id, payload != NULL ? payload : "{}");
             fflush(session->out);
+        } else if (seen == CLIENT_EVENT_OOM) {
+            fputs("LOCAL_ERROR out of memory recording event\n", session->err);
+            fflush(session->err);
         }
         client_frame_release(&frame);
         return;
@@ -772,6 +836,10 @@ static void flush_tx(ClientSession *session) {
                 return;
             }
             go_offline(session, "send error", false);
+            return;
+        }
+        if (sent == 0) {
+            go_offline(session, "send returned zero", false);
             return;
         }
         session->tx_offset += (size_t)sent;
@@ -816,6 +884,42 @@ static void read_socket(ClientSession *session, int64_t now) {
 }
 
 static void read_stdin(ClientSession *session) {
+    if (session->stdin_discarding) {
+        char trash[1024];
+        for (;;) {
+            const ssize_t got = read(session->stdin_fd, trash, sizeof(trash));
+            if (got < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return;
+                }
+                session->stdin_eof = true;
+                session->stdin_discarding = false;
+                return;
+            }
+            if (got == 0) {
+                session->stdin_eof = true;
+                session->stdin_discarding = false;
+                return;
+            }
+            char *nl = memchr(trash, '\n', (size_t)got);
+            if (nl != NULL) {
+                const size_t tail = (size_t)got - (size_t)(nl - trash) - 1;
+                if (tail > 0) {
+                    memcpy(session->stdin_buf, nl + 1, tail);
+                    session->stdin_len = tail;
+                    session->stdin_buf[tail] = '\0';
+                }
+                session->stdin_discarding = false;
+                OPENSSL_cleanse(trash, sizeof(trash));
+                return;
+            }
+            OPENSSL_cleanse(trash, sizeof(trash));
+        }
+    }
+
     const size_t space = sizeof(session->stdin_buf) - 1 - session->stdin_len;
     if (space == 0) {
         return;
@@ -838,6 +942,14 @@ static void read_stdin(ClientSession *session) {
         }
         session->stdin_len += (size_t)got;
         session->stdin_buf[session->stdin_len] = '\0';
+        if (session->stdin_len == sizeof(session->stdin_buf) - 1 &&
+            memchr(session->stdin_buf, '\n', session->stdin_len) == NULL) {
+            fputs("LOCAL_ERROR input line too long\n", session->err);
+            fflush(session->err);
+            OPENSSL_cleanse(session->stdin_buf, sizeof(session->stdin_buf));
+            session->stdin_len = 0;
+            session->stdin_discarding = true;
+        }
         return;
     }
 }
@@ -862,7 +974,8 @@ static bool pop_stdin_line(ClientSession *session, char *out, size_t out_size) {
     if (session->stdin_len > 0) {
         memmove(session->stdin_buf, session->stdin_buf + consume, session->stdin_len);
     }
-    session->stdin_buf[session->stdin_len] = '\0';
+    OPENSSL_cleanse(session->stdin_buf + session->stdin_len,
+                    sizeof(session->stdin_buf) - session->stdin_len);
     return true;
 }
 
@@ -878,6 +991,7 @@ static void pump_idle_work(ClientSession *session, int64_t now) {
     char line[CLIENT_STDIN_BUFFER_SIZE];
     if (pop_stdin_line(session, line, sizeof(line))) {
         handle_command_line(session, line, now);
+        OPENSSL_cleanse(line, sizeof(line));
     }
 }
 
@@ -932,7 +1046,7 @@ int client_session_step(ClientSession *session, int64_t now, int max_wait_ms) {
     };
     fds[1] = (struct pollfd){
         .fd = (!session->stdin_eof && session->stdin_fd >= 0 &&
-               session->stdin_len < sizeof(session->stdin_buf) - 1)
+               (session->stdin_discarding || session->stdin_len < sizeof(session->stdin_buf) - 1))
                   ? session->stdin_fd
                   : -1,
         .events = POLLIN,
@@ -952,10 +1066,13 @@ int client_session_step(ClientSession *session, int64_t now, int max_wait_ms) {
             return -1;
         }
     }
-    if (fds[0].revents & POLLOUT) {
+    if (fds[0].revents & POLLNVAL) {
+        go_offline(session, "socket closed", false);
+    }
+    if (session->online && (fds[0].revents & POLLOUT)) {
         flush_tx(session);
     }
-    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (session->online && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
         read_socket(session, now);
     }
     if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {

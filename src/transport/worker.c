@@ -1,4 +1,5 @@
 #include "transport/worker.h"
+#include "common/secure_zero.h"
 #include "transport/tcp.h"
 
 #include <errno.h>
@@ -33,6 +34,7 @@ static void ring_destroy(WorkerRing *ring) {
     while (ring->count > 0) {
         WorkerMessage item;
         ring_pop(ring, &item);
+        secure_zero(item.body, item.body_size);
         free(item.body);
     }
     free(ring->items);
@@ -69,6 +71,7 @@ static void *worker_main(void *argument) {
 
         WorkerMessage result = {.connection_id = job.connection_id};
         const bool produced = worker->handler(&job, &result, worker->context);
+        secure_zero(job.body, job.body_size);
         free(job.body);
 
         pthread_mutex_lock(&worker->mutex);
@@ -102,10 +105,14 @@ int worker_init(Worker *worker, size_t capacity, WorkerHandler handler, void *co
     worker->capacity = capacity;
     worker->handler = handler;
     worker->context = context;
+    bool mutex_ready = false;
+    bool cond_ready = false;
     if (!ring_init(&worker->jobs, capacity) || !ring_init(&worker->results, capacity) ||
-        pthread_mutex_init(&worker->mutex, NULL) != 0 ||
-        pthread_cond_init(&worker->cond, NULL) != 0 ||
+        !(mutex_ready = (pthread_mutex_init(&worker->mutex, NULL) == 0)) ||
+        !(cond_ready = (pthread_cond_init(&worker->cond, NULL) == 0)) ||
         pthread_create(&worker->thread, NULL, worker_main, worker) != 0) {
+        if (cond_ready) pthread_cond_destroy(&worker->cond);
+        if (mutex_ready) pthread_mutex_destroy(&worker->mutex);
         ring_destroy(&worker->jobs);
         ring_destroy(&worker->results);
         close(worker->pipe_fd[0]);

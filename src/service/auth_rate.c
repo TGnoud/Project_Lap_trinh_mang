@@ -50,7 +50,11 @@ static void record(AuthRateEntry *entry, const char *username, uint32_t ip, int6
     if (entry->count == 0) {
         entry->ip = ip;
         if (username != NULL) {
-            memcpy(entry->username, username, strlen(username) + 1);
+            const size_t len = strlen(username);
+            if (len > ACCOUNT_USERNAME_MAX) {
+                return;
+            }
+            memcpy(entry->username, username, len + 1);
         }
     }
     entry->failed_at[entry->count++] = now;

@@ -1,11 +1,15 @@
 #include "server/account_dispatch.h"
 
+#include "protocol/account.h"
 #include "protocol/dispatcher.h"
 #include "protocol/friend.h"
 #include "protocol/place.h"
 #include "protocol/share.h"
 #include "service/account.h"
+#include "service/friend.h"
+#include "service/place.h"
 #include "service/session.h"
+#include "service/share.h"
 #include "transport/tcp.h"
 
 #include <json-c/json.h>
@@ -53,46 +57,6 @@ bool handle_server_request(Connection *client, const char *body, size_t body_siz
     return queued;
 }
 
-static struct json_object *profile_reply(struct json_object *id, const AccountProfile *profile) {
-    struct json_object *data = json_object_new_object();
-    if (data == NULL ||
-        !dispatch_add_field(data, "user_id", json_object_new_int64(profile->user_id)) ||
-        !dispatch_add_field(data, "username", json_object_new_string(profile->username)) ||
-        !dispatch_add_field(data, "created_at", json_object_new_string(profile->created_at))) {
-        json_object_put(data);
-        return NULL;
-    }
-    return dispatch_success(id, data);
-}
-
-static bool request_credentials(const DispatchRequest *request, struct json_object **username,
-                                struct json_object **password) {
-    *username = json_object_object_get(request->payload, "username");
-    *password = json_object_object_get(request->payload, "password");
-    return json_object_object_length(request->payload) == 2 &&
-           json_object_is_type(*username, json_type_string) &&
-           json_object_is_type(*password, json_type_string);
-}
-
-static bool response_fits(struct json_object *id, size_t envelope_size) {
-    size_t id_size;
-    return json_object_to_json_string_length(id, JSON_C_TO_STRING_PLAIN, &id_size) != NULL &&
-           envelope_size + id_size <= FRAME_MAX_SIZE;
-}
-
-static struct json_object *session_reply(struct json_object *id, const SessionRecord *session,
-                                         const char *token) {
-    struct json_object *data = json_object_new_object();
-    if (data == NULL ||
-        !dispatch_add_field(data, "user_id", json_object_new_int64(session->user_id)) ||
-        !dispatch_add_field(data, "expires_at", json_object_new_string(session->expires_at)) ||
-        (token != NULL && !dispatch_add_field(data, "token", json_object_new_string(token)))) {
-        json_object_put(data);
-        return NULL;
-    }
-    return dispatch_success(id, data);
-}
-
 static const char *command_name(RequestCommand command) {
     static const char *const names[] = {
         [COMMAND_REGISTER] = "AUTH.REGISTER",
@@ -121,43 +85,41 @@ static AccountStatus authenticate(AccountWorkerContext *worker, const DispatchRe
                                   char token[SESSION_TOKEN_SIZE + 1]) {
     const char *username = NULL;
     const char *password = NULL;
+    size_t username_size = 0;
     size_t password_size = 0;
-    unsigned char digest[SESSION_SECRET_SIZE];
+    unsigned char digest[SESSION_SECRET_SIZE] = {0};
     if (request->command == COMMAND_LOGIN) {
-        struct json_object *name_value;
-        struct json_object *password_value;
-        if (!request_credentials(request, &name_value, &password_value)) {
-            return ACCOUNT_INVALID_PAYLOAD;
-        }
-        username = json_object_get_string(name_value);
-        password = json_object_get_string(password_value);
-        password_size = (size_t)json_object_get_string_len(password_value);
-        if (!account_valid_credentials(username, (size_t)json_object_get_string_len(name_value),
-                                       password_size)) {
+        if (!account_credentials_parse(request->payload, &username, &username_size,
+                                       &password, &password_size) ||
+            !account_valid_credentials(username, username_size, password_size)) {
             return ACCOUNT_INVALID_PAYLOAD;
         }
     } else {
-        struct json_object *value = json_object_object_get(request->payload, "token");
-        if (json_object_object_length(request->payload) != 1 ||
-            !json_object_is_type(value, json_type_string) ||
-            !session_token_digest(json_object_get_string(value),
-                                  (size_t)json_object_get_string_len(value), digest)) {
+        const char *raw_token = NULL;
+        size_t raw_token_size = 0;
+        if (!account_resume_parse(request->payload, &raw_token, &raw_token_size) ||
+            !session_token_digest(raw_token, raw_token_size, digest)) {
+            OPENSSL_cleanse(digest, sizeof(digest));
             return ACCOUNT_INVALID_PAYLOAD;
         }
     }
     if (metadata->user_id > 0) {
+        OPENSSL_cleanse(digest, sizeof(digest));
         return ACCOUNT_INVALID_STATE;
     }
     const int64_t now = monotonic_ms();
     if (now < 0) {
+        OPENSSL_cleanse(digest, sizeof(digest));
         return ACCOUNT_INTERNAL_ERROR;
     }
     if (!auth_rate_allowed(worker->rate, username, ip, now)) {
+        OPENSSL_cleanse(digest, sizeof(digest));
         return ACCOUNT_RATE_LIMITED;
     }
     const AccountStatus status = username != NULL
         ? session_login(worker->db, metadata, username, password, password_size, session, token)
         : session_resume(worker->db, metadata, digest, session);
+    OPENSSL_cleanse(digest, sizeof(digest));
     if (status == ACCOUNT_INVALID_CREDENTIALS) {
         const int64_t failed_at = monotonic_ms();
         auth_rate_record(worker->rate, username, ip, failed_at < now ? now : failed_at);
@@ -173,23 +135,23 @@ static struct json_object *auth_reply(AccountWorkerContext *worker, const Dispat
         "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,\"data\":"
         "{\"user_id\":9223372036854775807,\"expires_at\":\"0000-00-00T00:00:00Z\",\"token\":\"\"}}";
     if (request->command == COMMAND_LOGIN &&
-        !response_fits(request->id, sizeof(login_without_id) - 1 + SESSION_TOKEN_SIZE)) {
+        !protocol_response_fits(request->id, sizeof(login_without_id) - 1 + SESSION_TOKEN_SIZE)) {
         return NULL;
     }
     if (request->command == COMMAND_LOGOUT) {
         static const char logout_without_id[] = "{\"v\":1,\"type\":\"response\",\"request_id\":,"
                                                 "\"ok\":true,\"data\":{}}";
-        if (!response_fits(request->id, sizeof(logout_without_id) - 1)) {
+        if (!protocol_response_fits(request->id, sizeof(logout_without_id) - 1)) {
             return NULL;
         }
         AccountStatus status = ACCOUNT_INVALID_PAYLOAD;
-        if (json_object_object_length(request->payload) == 0) {
+        if (account_empty_payload(request->payload)) {
             status = session_logout(worker->db, &metadata, job->identity.session_id);
         }
         if (status == ACCOUNT_OK) {
             result->effect = WORKER_REVOKE_SESSION;
             result->identity = job->identity;
-            return dispatch_success(request->id, json_object_new_object());
+            return account_logout_response(request->id);
         }
         account_reject(worker->db, &metadata, status);
         return dispatch_error(request->id, account_status_code(status), "Account request failed");
@@ -204,7 +166,8 @@ static struct json_object *auth_reply(AccountWorkerContext *worker, const Dispat
         result->effect = WORKER_ATTACH_SESSION;
         result->identity.session_id = session.id;
         result->identity.user_id = session.user_id;
-        reply = session_reply(request->id, &session, request->command == COMMAND_LOGIN ? token : NULL);
+        reply = account_session_response(request->id, &session,
+                                         request->command == COMMAND_LOGIN ? token : NULL);
     } else {
         if (request->command == COMMAND_RESUME && session.user_id > 0) {
             metadata.user_id = session.user_id;
@@ -220,26 +183,27 @@ static struct json_object *account_reply(sqlite3 *db, const DispatchRequest *req
                                          const WorkerMessage *job, const AccountRequest *metadata) {
     AccountProfile profile;
     AccountStatus status;
-    const size_t fields = json_object_object_length(request->payload);
     if (request->command == COMMAND_REGISTER) {
-        struct json_object *username;
-        struct json_object *password;
-        if (!request_credentials(request, &username, &password)) {
+        const char *username = NULL;
+        const char *password = NULL;
+        size_t name_size = 0;
+        size_t password_size = 0;
+        if (!account_credentials_parse(request->payload, &username, &name_size,
+                                       &password, &password_size)) {
             status = account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
         } else {
-            const size_t name_size = (size_t)json_object_get_string_len(username);
             // Tính cận trên theo JSON compact với ID user dài nhất trước khi ghi tài khoản.
             static const char reply_without_id_and_name[] =
                 "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,\"data\":"
                 "{\"user_id\":9223372036854775807,\"username\":\"\",\"created_at\":\"0000-00-00T00:00:00Z\"}}";
-            if (!response_fits(request->id, name_size + sizeof(reply_without_id_and_name) - 1)) {
+            if (!protocol_response_fits(request->id,
+                                        name_size + sizeof(reply_without_id_and_name) - 1)) {
                 return NULL;
             }
-            status = account_register(db, metadata, json_object_get_string(username), name_size,
-                                      json_object_get_string(password),
-                                      (size_t)json_object_get_string_len(password), &profile);
+            status = account_register(db, metadata, username, name_size,
+                                      password, password_size, &profile);
         }
-    } else if (fields != 0) {
+    } else if (!account_empty_payload(request->payload)) {
         status = account_reject(db, metadata, ACCOUNT_INVALID_PAYLOAD);
     } else {
         status = session_check(db, job->identity.session_id, metadata->user_id);
@@ -250,7 +214,7 @@ static struct json_object *account_reply(sqlite3 *db, const DispatchRequest *req
         }
     }
     if (status == ACCOUNT_OK) {
-        return profile_reply(request->id, &profile);
+        return account_profile_response(request->id, &profile);
     }
     return dispatch_error(request->id, account_status_code(status), "Account request failed");
 }
@@ -391,7 +355,7 @@ static struct json_object *place_delete_reply(sqlite3 *db, const DispatchRequest
         "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,\"data\":"
         "{\"place_id\":\"00000000-0000-0000-0000-000000000000\","
         "\"version\":9223372036854775807,\"deleted_at\":\"0000-00-00T00:00:00Z\"}}";
-    if (!response_fits(request->id, sizeof(reply_without_id) - 1)) {
+    if (!protocol_response_fits(request->id, sizeof(reply_without_id) - 1)) {
         return NULL;
     }
     int64_t new_version = 0;
@@ -510,7 +474,7 @@ static struct json_object *friend_request_reply(sqlite3 *db, const DispatchReque
         return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
                               "Friend request failed");
     }
-    if (!response_fits(request->id, sizeof(FRIEND_REQUEST_REPLY_ENVELOPE) - 1)) {
+    if (!protocol_response_fits(request->id, sizeof(FRIEND_REQUEST_REPLY_ENVELOPE) - 1)) {
         return NULL;
     }
     FriendRequestRow created;
@@ -538,7 +502,7 @@ static struct json_object *friend_respond_reply(sqlite3 *db, const DispatchReque
         return dispatch_error(request->id, account_status_code(ACCOUNT_INTERNAL_ERROR),
                               "Friend request failed");
     }
-    if (!response_fits(request->id, sizeof(FRIEND_REQUEST_REPLY_ENVELOPE) - 1)) {
+    if (!protocol_response_fits(request->id, sizeof(FRIEND_REQUEST_REPLY_ENVELOPE) - 1)) {
         return NULL;
     }
     FriendRequestRow updated;
@@ -568,7 +532,7 @@ static struct json_object *friend_remove_reply(sqlite3 *db, const DispatchReques
     static const char reply_without_id[] =
         "{\"v\":1,\"type\":\"response\",\"request_id\":,\"ok\":true,"
         "\"data\":{\"friend_user_id\":9223372036854775807,\"removed\":true}}";
-    if (!response_fits(request->id, sizeof(reply_without_id) - 1)) {
+    if (!protocol_response_fits(request->id, sizeof(reply_without_id) - 1)) {
         return NULL;
     }
     const AccountStatus status = friend_remove(

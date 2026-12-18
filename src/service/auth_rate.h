@@ -1,7 +1,7 @@
 #ifndef PLACES_AUTH_RATE_H
 #define PLACES_AUTH_RATE_H
 
-#include "repository/account.h"
+#include "common/types.h"
 
 enum {
     AUTH_RATE_SLOTS = 256,

@@ -41,21 +41,22 @@ Vòng `poll()` sở hữu fd, RX/TX và các phiên đã gắn. Một worker ch�
 | Giới hạn | Hành vi |
 |---|---|
 | 256 kết nối, 16 accept/lượt | Listener và socket đã accept đều non-blocking. Đọc/ghi tối đa 64 KiB mỗi kết nối mỗi lượt. |
-| RX 128 KiB, TX 256 KiB/kết nối | Cấp phát theo nhu cầu. Tạm ngừng đọc ở TX 128 KiB, tiếp tục khi thấp hơn. Đóng riêng kết nối vượt trần. |
+| RX 64 KiB + 4 byte/frame, TX 256 KiB/kết nối | Cấp phát theo nhu cầu. Chỉ đọc đúng byte còn thiếu của frame hiện tại, giữ frame kế tiếp trong bộ đệm TCP của kernel. Tạm ngừng đọc ở TX 128 KiB, tiếp tục khi thấp hơn. Đóng riêng kết nối vượt trần. |
 | Một request đang chạy/kết nối | Giữ frame kế tiếp trong RX. Xử lý RX còn sẵn sau khi job xong, kể cả khi chưa có POLLIN mới. |
 | 256 job nghiệp vụ, 128 job xác thực | Queue đầy trả SERVER_BUSY nếu còn chỗ ghi. Queue kết quả có trần theo số job đã nhận. Reactor rút kết quả ngay khi pipe readable. |
-| Deadline monotonic | Connect 5 giây. Frame hoàn thành trong 10 giây từ byte đầu. TX đứng 15 giây thì đóng. Socket chưa xác thực và chưa có job auth hết hạn sau 15 giây. Job xác thực đã nhận có ngân sách riêng 45 giây cho login burst. Poll chờ tới deadline gần nhất. |
+| Deadline monotonic | Connect 5 giây. Frame hoàn thành trong 10 giây từ byte đầu. TX đứng 15 giây thì đóng. Socket chưa xác thực và chưa có job auth hết hạn sau 15 giây. Job xác thực đã nhận có ngân sách riêng 45 giây cho login burst (CLI cũng dùng timeout 45 giây cho `AUTH.REGISTER`/`LOGIN`/`RESUME` và 5 giây cho các lệnh thường). Poll chờ tới deadline gần nhất. |
 
 TX giữ nguyên frame và offset, dùng chung cho response/event. Chỉ bật POLLOUT khi còn byte chờ. Đọc byte cuối khi POLLIN kèm POLLHUP. Nếu peer đóng chiều ghi sau request đầy đủ, cho phép gửi response trong deadline. SIGTERM ngừng accept, hoàn tất job đang chạy hoặc hủy job còn chờ, rồi đóng fd/DB sạch để flush coverage.
 
 ```text
 CMakeLists.txt        # place_server, place_cli và CTest
 src/
+  common/            # kiểu dữ liệu dùng chung (DTO, mã trạng thái) không kéo SQLite/JSON
   transport/         # POSIX fd, poll, RX/TX, worker completion
-  protocol/          # framing, envelope, dispatcher
-  service/           # account, place, sync, friend, share, audit
+  protocol/          # framing, envelope, dispatcher, codec JSON (account, place, friend, share)
+  service/           # account, session, auth_rate, audit, place, friend, share
   repository/        # SQLite và migration
-  server/            # config, khởi động và dừng
+  server/            # config, khởi động, điều phối worker và dừng
   client/            # CLI, socket, demux và cache RAM
 migrations/
 tests/

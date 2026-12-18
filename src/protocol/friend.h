@@ -1,8 +1,8 @@
 #ifndef PLACES_PROTOCOL_FRIEND_H
 #define PLACES_PROTOCOL_FRIEND_H
 
+#include "common/types.h"
 #include "protocol/dispatcher.h"
-#include "service/friend.h"
 
 enum { FRIEND_PAGE_BODY_MAX = 60 * 1024 };
 

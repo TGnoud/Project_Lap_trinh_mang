@@ -28,17 +28,30 @@ static AccountStatus commit_audited_tx(sqlite3 *db, const AccountRequest *reques
     return ACCOUNT_OK;
 }
 
+static AccountStatus begin_authenticated_tx(sqlite3 *db, int64_t session_id,
+                                            const AccountRequest *request) {
+    if (session_id <= 0 || request->user_id <= 0) {
+        return account_reject(db, request, ACCOUNT_AUTH_REQUIRED);
+    }
+    const DbStatus begin = db_begin_immediate(db);
+    if (begin != DB_OK) {
+        return account_reject(db, request, account_storage_error(begin));
+    }
+    const AccountStatus session = session_check(db, session_id, request->user_id);
+    if (session != ACCOUNT_OK) {
+        return abort_request(db, request, session);
+    }
+    return ACCOUNT_OK;
+}
+
 AccountStatus friend_send_request(sqlite3 *db, int64_t session_id, const AccountRequest *request,
                                   const char *recipient_username, const char *utc,
                                   FriendRequestRow *created) {
-    const AccountStatus session = session_check(db, session_id, request->user_id);
-    if (session != ACCOUNT_OK) {
-        return account_reject(db, request, session);
+    const AccountStatus gate = begin_authenticated_tx(db, session_id, request);
+    if (gate != ACCOUNT_OK) {
+        return gate;
     }
-    DbStatus status = db_begin_immediate(db);
-    if (status != DB_OK) {
-        return account_reject(db, request, account_storage_error(status));
-    }
+    DbStatus status;
 
     AccountProfile recipient;
     bool found = false;
@@ -102,14 +115,11 @@ AccountStatus friend_send_request(sqlite3 *db, int64_t session_id, const Account
 AccountStatus friend_respond_request(sqlite3 *db, int64_t session_id, const AccountRequest *request,
                                      int64_t friend_request_id, FriendDecision decision,
                                      const char *utc, FriendRequestRow *updated) {
-    const AccountStatus session = session_check(db, session_id, request->user_id);
-    if (session != ACCOUNT_OK) {
-        return account_reject(db, request, session);
+    const AccountStatus gate = begin_authenticated_tx(db, session_id, request);
+    if (gate != ACCOUNT_OK) {
+        return gate;
     }
-    DbStatus status = db_begin_immediate(db);
-    if (status != DB_OK) {
-        return account_reject(db, request, account_storage_error(status));
-    }
+    DbStatus status;
 
     FriendRequestRow row;
     bool found = false;
@@ -153,18 +163,14 @@ AccountStatus friend_respond_request(sqlite3 *db, int64_t session_id, const Acco
 
 AccountStatus friend_remove(sqlite3 *db, int64_t session_id, const AccountRequest *request,
                             int64_t friend_user_id, const char *utc) {
-    const AccountStatus session = session_check(db, session_id, request->user_id);
-    if (session != ACCOUNT_OK) {
-        return account_reject(db, request, session);
-    }
-    DbStatus status = db_begin_immediate(db);
-    if (status != DB_OK) {
-        return account_reject(db, request, account_storage_error(status));
+    const AccountStatus gate = begin_authenticated_tx(db, session_id, request);
+    if (gate != ACCOUNT_OK) {
+        return gate;
     }
     int64_t user_low;
     int64_t user_high;
     normalize_pair(request->user_id, friend_user_id, &user_low, &user_high);
-    status = friend_delete_friendship(db, user_low, user_high);
+    const DbStatus status = friend_delete_friendship(db, user_low, user_high);
     if (status != DB_OK) {
         return abort_request(db, request, status == DB_CONSTRAINT ? ACCOUNT_NOT_FRIENDS
                                                                   : account_storage_error(status));
@@ -176,6 +182,9 @@ AccountStatus friend_list_requests(sqlite3 *db, int64_t session_id, int64_t user
                                    FriendDirection direction, int64_t after_id, int limit,
                                    FriendRequestRow *rows, size_t *count) {
     *count = 0;
+    if (limit < 1 || limit > FRIEND_MAX_LIMIT) {
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
     const AccountStatus session = session_check(db, session_id, user_id);
     if (session != ACCOUNT_OK) {
         return session;
@@ -188,6 +197,9 @@ AccountStatus friend_list_requests(sqlite3 *db, int64_t session_id, int64_t user
 AccountStatus friend_list(sqlite3 *db, int64_t session_id, int64_t user_id,
                           int64_t after_id, int limit, FriendRow *rows, size_t *count) {
     *count = 0;
+    if (limit < 1 || limit > FRIEND_MAX_LIMIT) {
+        return ACCOUNT_INVALID_PAYLOAD;
+    }
     const AccountStatus session = session_check(db, session_id, user_id);
     if (session != ACCOUNT_OK) {
         return session;

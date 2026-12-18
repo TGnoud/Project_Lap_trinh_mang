@@ -6,6 +6,7 @@
 #include "transport/frame_io.h"
 #include "transport/tcp.h"
 
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <poll.h>
 #include <stdio.h>
@@ -108,14 +109,14 @@ static void test_cache_user_isolation_shared_and_dedup(void) {
 
     // Dedup event_id (ép realloc mảng seen_events).
     for (int64_t id = 1; id <= 20; ++id) {
-        assert(client_cache_mark_event_seen(&cache, id));
-        assert(!client_cache_mark_event_seen(&cache, id));
+        assert(client_cache_mark_event_seen(&cache, id) == CLIENT_EVENT_NEW);
+        assert(client_cache_mark_event_seen(&cache, id) == CLIENT_EVENT_DUPLICATE);
     }
 
     // Bind sang user khác phải xóa sạch cache và event dedup của user cũ.
     client_cache_bind_user(&cache, 2, "bob");
     assert(cache.user_id == 2 && cache.count == 0 && cache.seen_count == 0 && cache.sync_cursor == 0);
-    assert(client_cache_mark_event_seen(&cache, 1));
+    assert(client_cache_mark_event_seen(&cache, 1) == CLIENT_EVENT_NEW);
     client_cache_clear(&cache);
 }
 
@@ -537,8 +538,120 @@ static void test_session_error_paths_and_edge_cases(void) {
 
     frame_reset(&in.reader);
     client_session_destroy(&session);
+    // Đảm bảo client_session_destroy() khôi phục cờ non-blocking ban đầu của stdin_fd.
+    assert((fcntl(stdin_pipe[0], F_GETFL, 0) & O_NONBLOCK) == 0);
     assert(close(sv[1]) == 0 && close(sv2[1]) == 0);
     assert(close(stdin_pipe[0]) == 0);
+    assert(fclose(out_fp) == 0 && fclose(err_fp) == 0);
+    free(out_buf);
+    free(err_buf);
+}
+
+static void test_overlong_stdin_and_auth_timeout(void) {
+    int stdin_pipe[2];
+    int sv[2];
+    assert(pipe(stdin_pipe) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    char *out_buf = NULL, *err_buf = NULL;
+    size_t out_len = 0, err_len = 0;
+    FILE *out_fp = open_memstream(&out_buf, &out_len);
+    FILE *err_fp = open_memstream(&err_buf, &err_len);
+    assert(out_fp != NULL && err_fp != NULL);
+
+    ClientSession session;
+    client_session_init(&session, "127.0.0.1", 9000, stdin_pipe[0], out_fp, err_fp, 5000);
+    assert(session.request_timeout_ms == CLIENT_REQUEST_TIMEOUT_MS);
+    assert(session.auth_timeout_ms == CLIENT_AUTH_TIMEOUT_MS);
+    assert(client_session_attach_fd(&session, sv[0]));
+
+    // Ghi một dòng > 8191 byte không có '\n' rồi kết thúc bằng '\n' + lệnh status hợp lệ.
+    char overlong[CLIENT_STDIN_BUFFER_SIZE + 128];
+    memset(overlong, 'x', sizeof(overlong));
+    overlong[sizeof(overlong) - 1] = '\n';
+    assert(write(stdin_pipe[1], overlong, sizeof(overlong)) == (ssize_t)sizeof(overlong));
+    write_all(stdin_pipe[1], "status\nlogin alice secret123\n");
+    const int64_t t0 = monotonic_ms();
+    pump_steps(&session, 6, t0);
+    fflush(out_fp);
+    fflush(err_fp);
+    assert(strstr(err_buf, "LOCAL_ERROR input line too long") != NULL);
+    assert(strstr(out_buf, "STATUS online=1") != NULL);
+    // Lệnh login dùng ngân sách auth_timeout_ms (45000 ms), không phải request_timeout_ms (5000 ms).
+    assert(session.pending_op == PENDING_LOGIN);
+    assert(session.pending_deadline_ms >= t0 + CLIENT_AUTH_TIMEOUT_MS);
+
+    // Response login thiếu trường bắt buộc phải báo lỗi LOCAL_ERROR thay vì im lặng.
+    FrameInput in = {0};
+    struct json_object *req = NULL;
+    expect_client_frame(&session, sv[1], &in, &req);
+    char bad_reply[256];
+    snprintf(bad_reply, sizeof(bad_reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":{\"user_id\":\"bad\"}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], bad_reply);
+    pump_steps(&session, 4, monotonic_ms());
+    fflush(err_fp);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid LOGIN response") != NULL);
+    assert(!session.authenticated);
+
+    // Kiểm tra thêm các nhánh response sai kiểu cho REGISTER, RESUME, ME, DELETE.
+    write_all(stdin_pipe[1], "register bob secret123\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    snprintf(bad_reply, sizeof(bad_reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":{}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], bad_reply);
+    pump_steps(&session, 3, monotonic_ms());
+
+    memcpy(session.token, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 65);
+    write_all(stdin_pipe[1], "resume\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    snprintf(bad_reply, sizeof(bad_reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":{}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], bad_reply);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "me\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    snprintf(bad_reply, sizeof(bad_reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":{}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], bad_reply);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "delete a0000000-0000-4000-8000-000000000001 1\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    snprintf(bad_reply, sizeof(bad_reply),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":{}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], bad_reply);
+    pump_steps(&session, 3, monotonic_ms());
+    fflush(err_fp);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid REGISTER response") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid RESUME response") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid ME response") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid DELETE response") != NULL);
+
+    // Ghi thêm dòng quá dài kèm phần dư sau '\n' trong cùng 1 lần đọc khi đang stdin_discarding.
+    char overlong2[CLIENT_STDIN_BUFFER_SIZE + 64];
+    memset(overlong2, 'y', CLIENT_STDIN_BUFFER_SIZE + 40);
+    overlong2[CLIENT_STDIN_BUFFER_SIZE + 40] = '\n';
+    memcpy(overlong2 + CLIENT_STDIN_BUFFER_SIZE + 41, "status\n", 7);
+    assert(write(stdin_pipe[1], overlong2, CLIENT_STDIN_BUFFER_SIZE + 48) ==
+           (ssize_t)(CLIENT_STDIN_BUFFER_SIZE + 48));
+    pump_steps(&session, 6, monotonic_ms());
+    fflush(out_fp);
+    assert(strstr(out_buf, "STATUS online=1") != NULL);
+
+    frame_reset(&in.reader);
+    client_session_destroy(&session);
+    assert((fcntl(stdin_pipe[0], F_GETFL, 0) & O_NONBLOCK) == 0);
+    assert(close(sv[1]) == 0 && close(stdin_pipe[0]) == 0 && close(stdin_pipe[1]) == 0);
     assert(fclose(out_fp) == 0 && fclose(err_fp) == 0);
     free(out_buf);
     free(err_buf);
@@ -549,5 +662,6 @@ int main(void) {
     test_protocol_uuid_and_demux();
     test_session_events_sync_conflict_offline_and_reconnect();
     test_session_error_paths_and_edge_cases();
+    test_overlong_stdin_and_auth_timeout();
     return 0;
 }

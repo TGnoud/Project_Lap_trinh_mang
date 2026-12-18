@@ -1,8 +1,9 @@
 #ifndef PLACES_ACCOUNT_DISPATCH_H
 #define PLACES_ACCOUNT_DISPATCH_H
 
-#include "transport/poll_server.h"
+#include "repository/db.h"
 #include "service/auth_rate.h"
+#include "transport/poll_server.h"
 
 typedef struct {
     sqlite3 *db;

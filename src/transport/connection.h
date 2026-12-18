@@ -16,7 +16,7 @@ enum {
     IO_QUOTA = 64 * 1024,
 };
 
-typedef struct EchoFrame EchoFrame;
+typedef struct TxFrame TxFrame;
 
 typedef struct {
     int fd;
@@ -25,8 +25,8 @@ typedef struct {
     int64_t session_id;
     uint32_t peer_ipv4;
     FrameReader rx;
-    EchoFrame *tx_first;
-    EchoFrame *tx_last;
+    TxFrame *tx_first;
+    TxFrame *tx_last;
     size_t tx_bytes;
     size_t tx_offset;
     int64_t rx_deadline;

@@ -8,8 +8,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-struct EchoFrame {
-    EchoFrame *next;
+struct TxFrame {
+    TxFrame *next;
     size_t size;
     unsigned char bytes[];
 };
@@ -56,7 +56,7 @@ bool connection_expired(const Connection *client, int64_t now) {
 }
 
 static void drop_sent_frame(Connection *client) {
-    EchoFrame *frame = client->tx_first;
+    TxFrame *frame = client->tx_first;
     client->tx_first = frame->next;
     client->tx_bytes -= sizeof(*frame) + frame->size;
     client->tx_offset = 0;
@@ -82,12 +82,12 @@ bool connection_queue_frame(Connection *client, const char *body, size_t body_si
         return false;
     }
     const size_t wire_size = FRAME_HEADER_SIZE + body_size;
-    const size_t allocation = sizeof(EchoFrame) + wire_size;
+    const size_t allocation = sizeof(TxFrame) + wire_size;
     if (allocation > TX_MAX_BYTES - client->tx_bytes) {
         fprintf(stderr, "TX limit on fd %d\n", client->fd);
         return false;
     }
-    EchoFrame *frame = malloc(allocation);
+    TxFrame *frame = malloc(allocation);
     if (frame == NULL) {
         perror("malloc");
         return false;
@@ -179,7 +179,7 @@ static bool read_frames(Connection *client, int64_t now, ConnectionDispatchFn di
 static bool write_frames(Connection *client, int64_t now, bool hung_up) {
     size_t quota = IO_QUOTA;
     while (quota != 0 && client->tx_first != NULL) {
-        const EchoFrame *frame = client->tx_first;
+        const TxFrame *frame = client->tx_first;
         const size_t remaining = frame->size - client->tx_offset;
         const size_t size = remaining < quota ? remaining : quota;
         // Giữ offset như bài 3-Chap3/bt2_tuan3.c, kể cả qua nhiều lượt poll.

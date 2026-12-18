@@ -1,5 +1,6 @@
 #include "protocol/share.h"
 #include "repository/friend.h"
+#include "service/share.h"
 
 #include <json-c/json.h>
 #include <stdio.h>
@@ -273,6 +274,18 @@ static void test_json(void) {
         assert(share_tag_response(id, &bad[i], 1) == NULL);
     }
     json_object_put(id);
+
+    // Kiểm tra phòng thủ recipient_count = 0 hoặc vượt SHARE_MAX_RECIPIENTS ngay tại tầng service.
+    sqlite3 *db = NULL;
+    assert(db_open(":memory:", &db) == 0 && db_migrate(db, NULL) == DB_OK);
+    const AccountRequest req = {.connection_id = 1, .user_id = 1, .action = "SHARE.TAG"};
+    int64_t cur_ver = 0;
+    const int64_t dummy_rec[1] = {2};
+    assert(share_tag(db, 1, &req, PLACE_ONE, 1, dummy_rec, 0, "2026-12-19T00:00:00Z",
+                     NULL, NULL, NULL, &cur_ver) == ACCOUNT_INVALID_PAYLOAD);
+    assert(share_tag(db, 1, &req, PLACE_ONE, 1, dummy_rec, SHARE_MAX_RECIPIENTS + 1,
+                     "2026-12-19T00:00:00Z", NULL, NULL, NULL, &cur_ver) == ACCOUNT_INVALID_PAYLOAD);
+    db_close(db);
 }
 
 int main(void) {

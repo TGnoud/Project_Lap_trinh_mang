@@ -1,8 +1,8 @@
 #ifndef PLACES_PROTOCOL_SHARE_H
 #define PLACES_PROTOCOL_SHARE_H
 
+#include "common/types.h"
 #include "protocol/dispatcher.h"
-#include "service/share.h"
 
 bool share_tag_parse(struct json_object *payload, char place_id[PLACE_UUID_SIZE + 1],
                      int64_t *expected_version, int64_t recipient_ids[SHARE_MAX_RECIPIENTS],
