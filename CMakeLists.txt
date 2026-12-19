@@ -279,4 +279,8 @@ if(BUILD_TESTING)
 
     add_test(NAME config.server_bad_db COMMAND place_server --port 0 --db /tmp)
     set_tests_properties(config.server_bad_db PROPERTIES LABELS w4 WILL_FAIL TRUE TIMEOUT 10)
+
+    add_test(NAME tcp.resilience COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/resilience_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(tcp.resilience PROPERTIES LABELS w4 TIMEOUT 60)
 endif()
