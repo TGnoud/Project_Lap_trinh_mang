@@ -283,4 +283,8 @@ if(BUILD_TESTING)
     add_test(NAME tcp.resilience COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/resilience_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(tcp.resilience PROPERTIES LABELS w4 TIMEOUT 60)
+
+    add_test(NAME load.metrics COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/load/test_metrics.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(load.metrics PROPERTIES LABELS w4 TIMEOUT 45)
 endif()
