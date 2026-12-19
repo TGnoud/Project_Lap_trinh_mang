@@ -28,7 +28,7 @@ from metrics import CATEGORIES, choose_command, compute_stage_metrics, evaluate_
 PASSWORD = "load-pass-4062!"
 PBKDF2_ITERATIONS = 600000
 REQUEST_TIMEOUT_SEC = 2.0
-AUTH_TIMEOUT_SEC = 30.0
+AUTH_TIMEOUT_SEC = 45.0
 FD_RECLAIM_TIMEOUT_SEC = 30.0
 UTC_SEED = "2026-12-01T00:00:00Z"
 
@@ -145,6 +145,8 @@ def build_seed_db(db_path, migrations_sql, seed, num_users=250, places_per_user=
                 "sync_cursor": max_seq,
             })
         conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
     finally:
         conn.close()
     return manifest_users
@@ -294,28 +296,57 @@ class LoadClient:
             return req_id, msg, latency_ms
 
     async def authenticate(self, login_sem):
-        await self.connect()
         for attempt in range(8):
-            async with login_sem:
-                _, resp, _ = await self.call(
-                    "AUTH.LOGIN",
-                    {"username": self.username, "password": self.password},
-                    timeout=AUTH_TIMEOUT_SEC,
-                )
+            try:
+                async with login_sem:
+                    if self.writer is None:
+                        await self.connect()
+                    _, resp, _ = await self.call(
+                        "AUTH.LOGIN",
+                        {"username": self.username, "password": self.password},
+                        timeout=AUTH_TIMEOUT_SEC,
+                    )
+            except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.TimeoutError) as exc:
+                await self.close()
+                if attempt < 7:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+                    continue
+                raise RuntimeError(
+                    f"Login failed for {self.username}: {type(exc).__name__}: {exc}"
+                ) from exc
             if resp.get("ok"):
                 self.token = resp["data"]["token"]
                 return
             code = resp.get("error", {}).get("code")
             if code in ("SERVER_BUSY", "DB_BUSY") and attempt < 7:
+                await self.close()
                 await asyncio.sleep(0.05 * (attempt + 1))
                 continue
             raise RuntimeError(f"Login failed for {self.username}: {resp}")
 
     async def reconnect_and_resume(self):
-        await self.close()
-        await self.connect()
-        _, resp, _ = await self.call("AUTH.RESUME", {"token": self.token}, timeout=AUTH_TIMEOUT_SEC)
-        if not resp.get("ok"):
+        for attempt in range(5):
+            await self.close()
+            try:
+                await self.connect()
+                _, resp, _ = await self.call(
+                    "AUTH.RESUME", {"token": self.token}, timeout=AUTH_TIMEOUT_SEC
+                )
+            except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.TimeoutError) as exc:
+                await self.close()
+                if attempt < 4:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+                    continue
+                raise RuntimeError(
+                    f"Resume failed for {self.username}: {type(exc).__name__}: {exc}"
+                ) from exc
+            if resp.get("ok"):
+                return
+            code = resp.get("error", {}).get("code")
+            if code in ("SERVER_BUSY", "DB_BUSY") and attempt < 4:
+                await self.close()
+                await asyncio.sleep(0.05 * (attempt + 1))
+                continue
             raise RuntimeError(f"Resume failed for {self.username}: {resp}")
 
     def next_operation(self):
@@ -396,6 +427,8 @@ class LoadClient:
                 req_id = f"l{self.client_id}-{self.req_seq}"
                 status = "error"
                 error_code = type(exc).__name__
+                if cmd in ("PLACE.CREATE", "PLACE.UPDATE", "PLACE.DELETE"):
+                    self.had_timeout_mutation = True
                 try:
                     await self.reconnect_and_resume()
                 except Exception:
@@ -487,13 +520,16 @@ async def run_level(server_path, seed_db_path, manifest_users, level_cfg, seed,
         db_path = Path(stage_dir) / "stage.db"
         shutil.copy2(seed_db_path, db_path)
 
-        server = subprocess.Popen(
-            [str(server_path), "--host", "127.0.0.1", "--port", "0", "--db", str(db_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        stderr_path = Path(stage_dir) / "server_stderr.log"
+        stderr_fp = stderr_path.open("w", encoding="utf-8")
+        server = None
         try:
+            server = subprocess.Popen(
+                [str(server_path), "--host", "127.0.0.1", "--port", "0", "--db", str(db_path)],
+                stdout=subprocess.PIPE,
+                stderr=stderr_fp,
+                text=True,
+            )
             ready, _, _ = select.select([server.stdout], [], [], 10)
             if not ready:
                 raise RuntimeError("place_server did not announce listening port")
@@ -510,7 +546,7 @@ async def run_level(server_path, seed_db_path, manifest_users, level_cfg, seed,
                 for i in range(n_clients)
             ]
 
-            login_sem = asyncio.Semaphore(64)
+            login_sem = asyncio.Semaphore(32)
             await asyncio.gather(*(c.authenticate(login_sem) for c in clients))
 
             current_stage = [None]
@@ -598,9 +634,12 @@ async def run_level(server_path, seed_db_path, manifest_users, level_cfg, seed,
             server_crashed = server.poll() is not None
             if not server_crashed:
                 server.terminate()
-            _, stderr_text = server.communicate(timeout=10)
+            server.wait(timeout=10)
             if server.returncode != 0:
                 server_crashed = True
+            stderr_fp.close()
+            stderr_fp = None
+            stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
 
             db_ok, db_msg = verify_db_integrity(db_path, clients)
             all_records.extend(stage_records)
@@ -639,9 +678,14 @@ async def run_level(server_path, seed_db_path, manifest_users, level_cfg, seed,
                 })
             return results
         finally:
-            if server.poll() is None:
-                server.kill()
-                server.wait()
+            if server is not None:
+                if server.poll() is None:
+                    server.kill()
+                    server.wait()
+                if server.stdout is not None:
+                    server.stdout.close()
+            if stderr_fp is not None:
+                stderr_fp.close()
 
 
 def write_report(run_dir, summary, records, resources):

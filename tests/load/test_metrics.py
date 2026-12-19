@@ -4,6 +4,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -146,6 +147,32 @@ def test_deterministic_seed():
             conn.close()
 
 
+def test_seed_db_checkpointed_single_file():
+    migrations = (Path(__file__).resolve().parents[2] / "migrations" / "001_init.sql").read_text("utf-8")
+    with tempfile.TemporaryDirectory(prefix="places-seed-ckpt-") as tmp:
+        seed_db = Path(tmp) / "seed.db"
+        copy_db = Path(tmp) / "copy.db"
+        build_seed_db(seed_db, migrations, seed=4062, num_users=3, places_per_user=10)
+
+        assert not Path(f"{seed_db}-wal").exists()
+        conn = sqlite3.connect(seed_db)
+        try:
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            assert journal_mode.lower() == "delete", journal_mode
+        finally:
+            conn.close()
+
+        shutil.copy2(seed_db, copy_db)
+        conn = sqlite3.connect(copy_db)
+        try:
+            assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert conn.execute("SELECT count(*) FROM users").fetchone() == (3,)
+            assert conn.execute("SELECT count(*) FROM places").fetchone() == (30,)
+            assert conn.execute("SELECT count(*) FROM change_log").fetchone() == (30,)
+        finally:
+            conn.close()
+
+
 def test_smoke_runner(server_path):
     runner = Path(__file__).resolve().parent / "run.py"
     with tempfile.TemporaryDirectory(prefix="places-load-smoke-") as tmp:
@@ -186,5 +213,6 @@ if __name__ == "__main__":
     test_workload_distribution()
     test_verdict_and_saturation()
     test_deterministic_seed()
+    test_seed_db_checkpointed_single_file()
     if len(sys.argv) > 1:
         test_smoke_runner(sys.argv[1])
