@@ -459,6 +459,246 @@ static void handle_delete_cmd(ClientSession *session, char *args, int64_t now) {
     (void)queue_request(session, PENDING_DELETE, "PLACE.DELETE", payload, uuid, now);
 }
 
+static bool add_optional_page_args(struct json_object *payload, const char *after_tok,
+                                   const char *limit_tok) {
+    int64_t val = 0;
+    if (after_tok != NULL) {
+        if (!parse_int64(after_tok, 1, &val) ||
+            !add_field(payload, "after_id", json_object_new_int64(val))) {
+            return false;
+        }
+    }
+    if (limit_tok != NULL) {
+        if (!parse_int64(limit_tok, 1, &val) ||
+            !add_field(payload, "limit", json_object_new_int64(val))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void handle_friend_cmd(ClientSession *session, const char *cmd, char *args, int64_t now) {
+    char *saveptr = NULL;
+    if (strcmp(cmd, "friend-add") == 0) {
+        char *user = strtok_r(args, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        if (user == NULL || extra != NULL) {
+            fputs("USAGE: friend-add <username>\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, true, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL || !add_field(payload, "username", json_object_new_string(user))) {
+            json_object_put(payload);
+            return;
+        }
+        (void)queue_request(session, PENDING_FRIEND_REQUEST, "FRIEND.REQUEST", payload, NULL, now);
+    } else if (strcmp(cmd, "friend-requests") == 0) {
+        char *dir = strtok_r(args, " \t", &saveptr);
+        char *after_tok = strtok_r(NULL, " \t", &saveptr);
+        char *limit_tok = strtok_r(NULL, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        if (dir == NULL || extra != NULL ||
+            (strcmp(dir, "INCOMING") != 0 && strcmp(dir, "OUTGOING") != 0)) {
+            fputs("USAGE: friend-requests <INCOMING|OUTGOING> [after_id] [limit]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, false, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL || !add_field(payload, "direction", json_object_new_string(dir)) ||
+            !add_optional_page_args(payload, after_tok, limit_tok)) {
+            json_object_put(payload);
+            fputs("USAGE: friend-requests <INCOMING|OUTGOING> [after_id] [limit]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        (void)queue_request(session, PENDING_FRIEND_REQUESTS, "FRIEND.REQUESTS", payload, NULL, now);
+    } else if (strcmp(cmd, "friend-respond") == 0) {
+        char *id_tok = strtok_r(args, " \t", &saveptr);
+        char *dec = strtok_r(NULL, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        int64_t req_id = 0;
+        if (id_tok == NULL || dec == NULL || extra != NULL || !parse_int64(id_tok, 1, &req_id) ||
+            (strcmp(dec, "ACCEPT") != 0 && strcmp(dec, "REJECT") != 0)) {
+            fputs("USAGE: friend-respond <friend_request_id> <ACCEPT|REJECT>\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, true, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL ||
+            !add_field(payload, "friend_request_id", json_object_new_int64(req_id)) ||
+            !add_field(payload, "decision", json_object_new_string(dec))) {
+            json_object_put(payload);
+            return;
+        }
+        (void)queue_request(session, PENDING_FRIEND_RESPOND, "FRIEND.RESPOND", payload, NULL, now);
+    } else if (strcmp(cmd, "friend-remove") == 0) {
+        char *id_tok = strtok_r(args, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        int64_t uid = 0;
+        if (id_tok == NULL || extra != NULL || !parse_int64(id_tok, 1, &uid)) {
+            fputs("USAGE: friend-remove <friend_user_id>\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, true, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL || !add_field(payload, "friend_user_id", json_object_new_int64(uid))) {
+            json_object_put(payload);
+            return;
+        }
+        (void)queue_request(session, PENDING_FRIEND_REMOVE, "FRIEND.REMOVE", payload, NULL, now);
+    } else {
+        char *after_tok = strtok_r(args, " \t", &saveptr);
+        char *limit_tok = strtok_r(NULL, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        if (extra != NULL) {
+            fputs("USAGE: friends [after_id] [limit]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, false, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL || !add_optional_page_args(payload, after_tok, limit_tok)) {
+            json_object_put(payload);
+            fputs("USAGE: friends [after_id] [limit]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        (void)queue_request(session, PENDING_FRIEND_LIST, "FRIEND.LIST", payload, NULL, now);
+    }
+}
+
+static void handle_share_cmd(ClientSession *session, const char *cmd, char *args, int64_t now) {
+    char *saveptr = NULL;
+    if (strcmp(cmd, "tag") == 0) {
+        char *id_tok = strtok_r(args, " \t", &saveptr);
+        char *ver_tok = strtok_r(NULL, " \t", &saveptr);
+        char uuid[CLIENT_UUID_SIZE + 1];
+        int64_t expected_version = 0;
+        if (id_tok == NULL || ver_tok == NULL ||
+            !client_normalize_uuid(id_tok, uuid) || !parse_int64(ver_tok, 1, &expected_version)) {
+            fputs("USAGE: tag <place_id> <expected_version> <recipient_id> [...]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        int64_t ids[20];
+        size_t count = 0;
+        for (char *tok = strtok_r(NULL, " \t", &saveptr); tok != NULL;
+             tok = strtok_r(NULL, " \t", &saveptr)) {
+            if (count >= 20 || !parse_int64(tok, 1, &ids[count])) {
+                fputs("USAGE: tag <place_id> <expected_version> <recipient_id> [...]\n",
+                      session->err);
+                fflush(session->err);
+                return;
+            }
+            ++count;
+        }
+        if (count == 0) {
+            fputs("USAGE: tag <place_id> <expected_version> <recipient_id> [...]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, true, cmd)) {
+            return;
+        }
+        struct json_object *arr = json_object_new_array();
+        struct json_object *payload = json_object_new_object();
+        if (arr == NULL || payload == NULL) {
+            json_object_put(arr);
+            json_object_put(payload);
+            return;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            struct json_object *item = json_object_new_int64(ids[i]);
+            if (item == NULL || json_object_array_add(arr, item) != 0) {
+                json_object_put(item);
+                json_object_put(arr);
+                json_object_put(payload);
+                return;
+            }
+        }
+        if (!add_field(payload, "recipient_ids", arr) ||
+            !add_field(payload, "place_id", json_object_new_string(uuid)) ||
+            !add_field(payload, "expected_version", json_object_new_int64(expected_version))) {
+            json_object_put(payload);
+            return;
+        }
+        (void)queue_request(session, PENDING_SHARE_TAG, "SHARE.TAG", payload, uuid, now);
+    } else if (strcmp(cmd, "inbox") == 0) {
+        char *first = strtok_r(args, " \t", &saveptr);
+        bool unacked_only = false;
+        char *after_tok = first;
+        if (first != NULL && strcmp(first, "unacked") == 0) {
+            unacked_only = true;
+            after_tok = strtok_r(NULL, " \t", &saveptr);
+        }
+        char *limit_tok = after_tok != NULL ? strtok_r(NULL, " \t", &saveptr) : NULL;
+        char *extra = limit_tok != NULL ? strtok_r(NULL, " \t", &saveptr) : NULL;
+        if (extra != NULL) {
+            fputs("USAGE: inbox [unacked] [after_id] [limit]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, false, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL ||
+            (unacked_only && !add_field(payload, "unacked_only", json_object_new_boolean(true))) ||
+            !add_optional_page_args(payload, after_tok, limit_tok)) {
+            json_object_put(payload);
+            fputs("USAGE: inbox [unacked] [after_id] [limit]\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        (void)queue_request(session, PENDING_INBOX_LIST, "INBOX.LIST", payload, NULL, now);
+    } else if (strcmp(cmd, "ack") == 0) {
+        char *id_tok = strtok_r(args, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        int64_t event_id = 0;
+        if (id_tok == NULL || extra != NULL || !parse_int64(id_tok, 1, &event_id)) {
+            fputs("USAGE: ack <event_id>\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (ensure_online_for_command(session, true, cmd)) {
+            (void)send_inbox_ack(session, event_id, now);
+        }
+    } else {
+        char *id_tok = strtok_r(args, " \t", &saveptr);
+        char *extra = strtok_r(NULL, " \t", &saveptr);
+        int64_t share_id = 0;
+        if (id_tok == NULL || extra != NULL || !parse_int64(id_tok, 1, &share_id)) {
+            fputs("USAGE: save <share_id>\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        if (!ensure_online_for_command(session, true, cmd)) {
+            return;
+        }
+        struct json_object *payload = json_object_new_object();
+        if (payload == NULL || !add_field(payload, "share_id", json_object_new_int64(share_id))) {
+            json_object_put(payload);
+            return;
+        }
+        (void)queue_request(session, PENDING_SHARE_SAVE, "SHARE.SAVE", payload, NULL, now);
+    }
+}
+
 static void handle_command_line(ClientSession *session, char *line, int64_t now) {
     char *trimmed = trim_whitespace(line);
     if (trimmed[0] == '\0' || trimmed[0] == '#') {
@@ -478,7 +718,8 @@ static void handle_command_line(ClientSession *session, char *line, int64_t now)
         session->running = false;
     } else if (strcmp(trimmed, "help") == 0) {
         fputs("Commands: ping, register, login, resume, reconnect, logout, me, sync, "
-              "list, get, create, update, delete, status, quit\n", session->out);
+              "list, get, create, update, delete, friend-add, friend-requests, friend-respond, "
+              "friend-remove, friends, tag, inbox, ack, save, status, quit\n", session->out);
         fflush(session->out);
     } else if (strcmp(trimmed, "status") == 0) {
         fprintf(session->out, "STATUS online=%d auth=%d user_id=%lld stale=%d cursor=%lld cached=%zu\n",
@@ -607,6 +848,13 @@ static void handle_command_line(ClientSession *session, char *line, int64_t now)
         handle_update_cmd(session, args, now);
     } else if (strcmp(trimmed, "delete") == 0) {
         handle_delete_cmd(session, args, now);
+    } else if (strcmp(trimmed, "friend-add") == 0 || strcmp(trimmed, "friend-requests") == 0 ||
+               strcmp(trimmed, "friend-respond") == 0 || strcmp(trimmed, "friend-remove") == 0 ||
+               strcmp(trimmed, "friends") == 0) {
+        handle_friend_cmd(session, trimmed, args, now);
+    } else if (strcmp(trimmed, "tag") == 0 || strcmp(trimmed, "inbox") == 0 ||
+               strcmp(trimmed, "ack") == 0 || strcmp(trimmed, "save") == 0) {
+        handle_share_cmd(session, trimmed, args, now);
     } else {
         fprintf(session->err, "LOCAL_ERROR unknown command: %s\n", trimmed);
         fflush(session->err);
@@ -663,7 +911,7 @@ static void handle_sync_response(ClientSession *session, struct json_object *dat
 static void handle_response_error(ClientSession *session, ClientPendingOp op,
                                   const char *place_id, const ClientFrame *frame, int64_t now) {
     if (strcmp(frame->error_code, "CONFLICT") == 0 &&
-        (op == PENDING_UPDATE || op == PENDING_DELETE)) {
+        (op == PENDING_UPDATE || op == PENDING_DELETE || op == PENDING_SHARE_TAG)) {
         fprintf(session->out, "SERVER_ERROR CONFLICT current_version=%lld: %s\n",
                 (long long)frame->current_version, frame->error_message);
         fprintf(session->out,
@@ -763,7 +1011,7 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
         fprintf(session->out, "ME user_id=%lld username=%s created_at=%s\n",
                 (long long)uid, uname, created);
     } else if (op == PENDING_GET || op == PENDING_CREATE || op == PENDING_UPDATE ||
-               op == PENDING_CONFLICT_RELOAD) {
+               op == PENDING_CONFLICT_RELOAD || op == PENDING_SHARE_SAVE) {
         ClientPlace place;
         if (client_parse_place_json(json_object_object_get(data, "place"), &place)) {
             (void)client_cache_upsert(&session->cache, &place);
@@ -773,6 +1021,8 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
                 fputs("UPDATE_OK ", session->out);
             } else if (op == PENDING_CONFLICT_RELOAD) {
                 fputs("CONFLICT_LATEST ", session->out);
+            } else if (op == PENDING_SHARE_SAVE) {
+                fputs("SAVE_OK ", session->out);
             }
             client_cache_print_place(&place, false, session->out);
         }
@@ -795,6 +1045,110 @@ static void handle_response_ok(ClientSession *session, ClientPendingOp op,
         (void)json_int64(data, "event_id", &acked_id);
         client_cache_mark_event_acked(&session->cache, acked_id);
         fprintf(session->out, "ACK_OK event_id=%lld\n", (long long)acked_id);
+    } else if (op == PENDING_FRIEND_REQUEST || op == PENDING_FRIEND_RESPOND) {
+        struct json_object *req = json_object_object_get(data, "request");
+        int64_t id = 0;
+        const char *sender = json_object_is_type(req, json_type_object)
+            ? json_str(req, "sender_username") : NULL;
+        const char *recip = json_object_is_type(req, json_type_object)
+            ? json_str(req, "recipient_username") : NULL;
+        const char *st = json_object_is_type(req, json_type_object) ? json_str(req, "status") : NULL;
+        if (!json_object_is_type(req, json_type_object) || !json_int64(req, "id", &id) ||
+            sender == NULL || recip == NULL || st == NULL) {
+            fputs("LOCAL_ERROR invalid FRIEND response\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        fprintf(session->out, "%s id=%lld sender=%s recipient=%s status=%s\n",
+                op == PENDING_FRIEND_REQUEST ? "FRIEND_REQUEST_OK" : "FRIEND_RESPOND_OK",
+                (long long)id, sender, recip, st);
+    } else if (op == PENDING_FRIEND_REMOVE) {
+        int64_t uid = 0;
+        if (!json_int64(data, "friend_user_id", &uid)) {
+            fputs("LOCAL_ERROR invalid FRIEND.REMOVE response\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        fprintf(session->out, "FRIEND_REMOVE_OK friend_user_id=%lld\n", (long long)uid);
+    } else if (op == PENDING_FRIEND_REQUESTS || op == PENDING_FRIEND_LIST ||
+               op == PENDING_INBOX_LIST) {
+        struct json_object *items = json_object_object_get(data, "items");
+        if (!json_object_is_type(items, json_type_array)) {
+            fputs("LOCAL_ERROR invalid list response\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        const size_t n = json_object_array_length(items);
+        for (size_t i = 0; i < n; ++i) {
+            struct json_object *entry = json_object_array_get_idx(items, i);
+            if (!json_object_is_type(entry, json_type_object)) {
+                continue;
+            }
+            if (op == PENDING_FRIEND_REQUESTS) {
+                int64_t id = 0, sid = 0, rid = 0;
+                const char *su = json_str(entry, "sender_username");
+                const char *ru = json_str(entry, "recipient_username");
+                const char *st = json_str(entry, "status");
+                if (json_int64(entry, "id", &id) && json_int64(entry, "sender_id", &sid) &&
+                    json_int64(entry, "recipient_id", &rid) && su != NULL && ru != NULL && st != NULL) {
+                    fprintf(session->out, "FRIEND_REQ id=%lld sender=%lld:%s recipient=%lld:%s status=%s\n",
+                            (long long)id, (long long)sid, su, (long long)rid, ru, st);
+                }
+            } else if (op == PENDING_FRIEND_LIST) {
+                int64_t uid = 0;
+                const char *un = json_str(entry, "username");
+                const char *since = json_str(entry, "created_at");
+                if (json_int64(entry, "user_id", &uid) && un != NULL && since != NULL) {
+                    fprintf(session->out, "FRIEND user_id=%lld username=%s since=%s\n",
+                            (long long)uid, un, since);
+                }
+            } else {
+                int64_t sh_id = 0, ev_id = 0;
+                const char *by = json_str(entry, "shared_by");
+                const char *acked = json_str(entry, "acked_at");
+                struct json_object *snap = json_object_object_get(entry, "snapshot");
+                const char *cat = json_object_is_type(snap, json_type_object) ? json_str(snap, "category") : NULL;
+                const char *name = json_object_is_type(snap, json_type_object) ? json_str(snap, "name") : NULL;
+                const char *addr = json_object_is_type(snap, json_type_object) ? json_str(snap, "address") : NULL;
+                const char *note = json_object_is_type(snap, json_type_object) ? json_str(snap, "note") : NULL;
+                if (json_int64(entry, "share_id", &sh_id) && json_int64(entry, "event_id", &ev_id) &&
+                    by != NULL && cat != NULL && name != NULL && addr != NULL && note != NULL) {
+                    fprintf(session->out,
+                            "INBOX share_id=%lld event_id=%lld shared_by=%s acked=%s [%s] %s | %s | note=%s\n",
+                            (long long)sh_id, (long long)ev_id, by, acked != NULL ? acked : "null",
+                            cat, name, addr, note);
+                }
+            }
+        }
+        int64_t cursor = 0;
+        const bool has_cursor = json_int64(data, "next_cursor", &cursor);
+        const char *tag = op == PENDING_FRIEND_REQUESTS ? "FRIEND_REQS_END"
+                        : op == PENDING_FRIEND_LIST ? "FRIENDS_END" : "INBOX_END";
+        if (has_cursor) {
+            fprintf(session->out, "%s count=%zu next_cursor=%lld\n", tag, n, (long long)cursor);
+        } else {
+            fprintf(session->out, "%s count=%zu next_cursor=null\n", tag, n);
+        }
+    } else if (op == PENDING_SHARE_TAG) {
+        struct json_object *shares = json_object_object_get(data, "shares");
+        if (!json_object_is_type(shares, json_type_array)) {
+            fputs("LOCAL_ERROR invalid SHARE.TAG response\n", session->err);
+            fflush(session->err);
+            return;
+        }
+        const size_t n = json_object_array_length(shares);
+        for (size_t i = 0; i < n; ++i) {
+            struct json_object *entry = json_object_array_get_idx(shares, i);
+            int64_t sh_id = 0, ev_id = 0, rid = 0, ver = 0;
+            if (json_object_is_type(entry, json_type_object) &&
+                json_int64(entry, "share_id", &sh_id) && json_int64(entry, "event_id", &ev_id) &&
+                json_int64(entry, "recipient_id", &rid) && json_int64(entry, "source_version", &ver)) {
+                fprintf(session->out,
+                        "SHARE_TAGGED share_id=%lld event_id=%lld recipient_id=%lld source_version=%lld\n",
+                        (long long)sh_id, (long long)ev_id, (long long)rid, (long long)ver);
+            }
+        }
+        fprintf(session->out, "TAG_OK count=%zu\n", n);
     }
     fflush(session->out);
 }

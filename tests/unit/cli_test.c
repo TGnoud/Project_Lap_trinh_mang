@@ -688,11 +688,238 @@ static void test_overlong_stdin_and_auth_timeout(void) {
     free(err_buf);
 }
 
+static void send_ok_reply(int fd, struct json_object *req, const char *data_json) {
+    char buf[2048];
+    const int n = snprintf(buf, sizeof(buf),
+                           "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":true,\"data\":%s}",
+                           json_object_get_string(json_object_object_get(req, "request_id")),
+                           data_json);
+    assert(n > 0 && (size_t)n < sizeof(buf));
+    send_json(fd, buf);
+}
+
+static void test_session_w3_commands(void) {
+    int sv[2];
+    int stdin_pipe[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(pipe(stdin_pipe) == 0);
+
+    char *out_buf = NULL;
+    size_t out_len = 0;
+    char *err_buf = NULL;
+    size_t err_len = 0;
+    FILE *out_fp = open_memstream(&out_buf, &out_len);
+    FILE *err_fp = open_memstream(&err_buf, &err_len);
+    assert(out_fp != NULL && err_fp != NULL);
+
+    ClientSession session;
+    client_session_init(&session, "127.0.0.1", 9000, stdin_pipe[0], out_fp, err_fp, 5000);
+    assert(client_session_attach_fd(&session, sv[0]));
+    session.authenticated = true;
+    client_cache_bind_user(&session.cache, 1, "alice");
+
+    // 1. Các lỗi cú pháp cho đủ 9 lệnh W3.
+    write_all(stdin_pipe[1],
+              "friend-add\nfriend-add a b\n"
+              "friend-requests\nfriend-requests BAD\nfriend-requests INCOMING 0\nfriend-requests INCOMING 1 0\n"
+              "friend-respond 1\nfriend-respond 0 ACCEPT\nfriend-respond 1 MAYBE\n"
+              "friend-remove\nfriend-remove 0\n"
+              "friends 1 2 extra\nfriends 0\n"
+              "tag bad 1 2\ntag a0000000-0000-4000-8000-000000000001 1\n"
+              "tag a0000000-0000-4000-8000-000000000001 1 bad\n"
+              "inbox unacked 1 2 extra\ninbox 0\n"
+              "ack\nack 0\n"
+              "save\nsave 0\n");
+    pump_steps(&session, 30, monotonic_ms());
+    fflush(err_fp);
+    assert(strstr(err_buf, "USAGE: friend-add") != NULL);
+    assert(strstr(err_buf, "USAGE: friend-requests") != NULL);
+    assert(strstr(err_buf, "USAGE: friend-respond") != NULL);
+    assert(strstr(err_buf, "USAGE: friend-remove") != NULL);
+    assert(strstr(err_buf, "USAGE: friends") != NULL);
+    assert(strstr(err_buf, "USAGE: tag") != NULL);
+    assert(strstr(err_buf, "USAGE: inbox") != NULL);
+    assert(strstr(err_buf, "USAGE: ack") != NULL);
+    assert(strstr(err_buf, "USAGE: save") != NULL);
+
+    FrameInput in = {0};
+    struct json_object *req = NULL;
+
+    // 2. friend-add (OK + invalid response)
+    write_all(stdin_pipe[1], "friend-add bob\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "FRIEND.REQUEST") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"request\":{\"id\":5,\"sender_username\":\"alice\",\"recipient_username\":\"bob\","
+                  "\"status\":\"PENDING\"}}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "friend-add carol\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    send_ok_reply(sv[1], req, "{}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 3. friend-requests (with after_id/limit + next_cursor numeric + invalid list response)
+    write_all(stdin_pipe[1], "friend-requests INCOMING 1 10\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "FRIEND.REQUESTS") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"items\":[{\"id\":5,\"sender_id\":2,\"sender_username\":\"bob\","
+                  "\"recipient_id\":1,\"recipient_username\":\"alice\",\"status\":\"PENDING\"},123],"
+                  "\"next_cursor\":5}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 4. friend-respond
+    write_all(stdin_pipe[1], "friend-respond 5 ACCEPT\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "FRIEND.RESPOND") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"request\":{\"id\":5,\"sender_username\":\"bob\",\"recipient_username\":\"alice\","
+                  "\"status\":\"ACCEPTED\"}}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 5. friends (null cursor + bad response)
+    write_all(stdin_pipe[1], "friends 1 5\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "FRIEND.LIST") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"items\":[{\"user_id\":2,\"username\":\"bob\",\"created_at\":\"2026-12-19T00:00:00Z\"}],"
+                  "\"next_cursor\":null}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "friends\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    send_ok_reply(sv[1], req, "{}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 6. friend-remove (OK + bad response)
+    write_all(stdin_pipe[1], "friend-remove 2\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "FRIEND.REMOVE") == 0);
+    send_ok_reply(sv[1], req, "{\"friend_user_id\":2,\"removed\":true}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "friend-remove 3\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    send_ok_reply(sv[1], req, "{}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 7. tag (OK, bad response, and CONFLICT reload)
+    write_all(stdin_pipe[1], "tag a0000000-0000-4000-8000-000000000001 1 2 3\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "SHARE.TAG") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"shares\":[{\"share_id\":11,\"event_id\":11,\"recipient_id\":2,\"source_version\":1}]}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "tag a0000000-0000-4000-8000-000000000001 1 2\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    send_ok_reply(sv[1], req, "{}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "tag a0000000-0000-4000-8000-000000000001 1 2\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    char conflict[512];
+    snprintf(conflict, sizeof(conflict),
+             "{\"v\":1,\"type\":\"response\",\"request_id\":\"%s\",\"ok\":false,"
+             "\"error\":{\"code\":\"CONFLICT\",\"message\":\"stale\",\"current_version\":2}}",
+             json_object_get_string(json_object_object_get(req, "request_id")));
+    json_object_put(req);
+    send_json(sv[1], conflict);
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "PLACE.GET") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"place\":{\"id\":\"a0000000-0000-4000-8000-000000000001\",\"name\":\"V2\","
+                  "\"address\":\"HN\",\"category\":\"FOOD\",\"note\":\"\",\"version\":2,"
+                  "\"source_type\":\"OWN\",\"created_at\":\"t1\",\"updated_at\":\"t2\"}}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 8. inbox (unacked + all), ack, save
+    write_all(stdin_pipe[1], "inbox unacked 1 10\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "INBOX.LIST") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"items\":[{\"share_id\":11,\"event_id\":11,\"shared_by\":\"bob\",\"acked_at\":null,"
+                  "\"snapshot\":{\"category\":\"COFFEE\",\"name\":\"Cafe\",\"address\":\"HN\",\"note\":\"hi\"}},"
+                  "{\"share_id\":12,\"event_id\":12,\"shared_by\":\"bob\",\"acked_at\":\"2026-12-19T00:00:00Z\","
+                  "\"snapshot\":{\"category\":\"FOOD\",\"name\":\"Pho\",\"address\":\"HN\",\"note\":\"\"}}],"
+                  "\"next_cursor\":null}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "ack 11\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "INBOX.ACK") == 0);
+    send_ok_reply(sv[1], req, "{\"event_id\":11}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    write_all(stdin_pipe[1], "save 11\n");
+    expect_client_frame(&session, sv[1], &in, &req);
+    assert(strcmp(json_object_get_string(json_object_object_get(req, "command")), "SHARE.SAVE") == 0);
+    send_ok_reply(sv[1], req,
+                  "{\"place\":{\"id\":\"b0000000-0000-4000-8000-000000000011\",\"name\":\"Cafe\","
+                  "\"address\":\"HN\",\"category\":\"COFFEE\",\"note\":\"hi\",\"version\":1,"
+                  "\"source_type\":\"SHARED\",\"shared_by\":\"bob\",\"source_share_id\":11,"
+                  "\"created_at\":\"t1\",\"updated_at\":\"t1\"}}");
+    json_object_put(req);
+    pump_steps(&session, 3, monotonic_ms());
+
+    // 9. Offline block cho toàn bộ lệnh W3.
+    session.online = false;
+    write_all(stdin_pipe[1],
+              "friend-add bob\nfriend-requests INCOMING\nfriend-respond 1 ACCEPT\n"
+              "friend-remove 2\nfriends\ntag a0000000-0000-4000-8000-000000000001 1 2\n"
+              "inbox\nack 11\nsave 11\n");
+    pump_steps(&session, 15, monotonic_ms());
+
+    fflush(out_fp);
+    fflush(err_fp);
+    assert(strstr(out_buf, "FRIEND_REQUEST_OK id=5") != NULL);
+    assert(strstr(out_buf, "FRIEND_REQ id=5 sender=2:bob") != NULL);
+    assert(strstr(out_buf, "FRIEND_REQS_END count=2 next_cursor=5") != NULL);
+    assert(strstr(out_buf, "FRIEND_RESPOND_OK id=5") != NULL);
+    assert(strstr(out_buf, "FRIEND user_id=2 username=bob") != NULL);
+    assert(strstr(out_buf, "FRIENDS_END count=1 next_cursor=null") != NULL);
+    assert(strstr(out_buf, "FRIEND_REMOVE_OK friend_user_id=2") != NULL);
+    assert(strstr(out_buf, "SHARE_TAGGED share_id=11 event_id=11 recipient_id=2") != NULL);
+    assert(strstr(out_buf, "TAG_OK count=1") != NULL);
+    assert(strstr(out_buf, "INBOX share_id=11 event_id=11 shared_by=bob acked=null") != NULL);
+    assert(strstr(out_buf, "INBOX_END count=2 next_cursor=null") != NULL);
+    assert(strstr(out_buf, "ACK_OK event_id=11") != NULL);
+    assert(strstr(out_buf, "SAVE_OK PLACE b0000000-0000-4000-8000-000000000011 v1 [COFFEE] [SHARED by bob]") != NULL);
+    assert(client_cache_find(&session.cache, "b0000000-0000-4000-8000-000000000011") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid FRIEND response") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid FRIEND.REMOVE response") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid list response") != NULL);
+    assert(strstr(err_buf, "LOCAL_ERROR invalid SHARE.TAG response") != NULL);
+    assert(strstr(err_buf, "OFFLINE: write command blocked (save)") != NULL);
+
+    frame_reset(&in.reader);
+    client_session_destroy(&session);
+    assert(close(sv[1]) == 0 && close(stdin_pipe[0]) == 0 && close(stdin_pipe[1]) == 0);
+    assert(fclose(out_fp) == 0 && fclose(err_fp) == 0);
+    free(out_buf);
+    free(err_buf);
+}
+
 int main(void) {
     test_cache_user_isolation_shared_and_dedup();
     test_protocol_uuid_and_demux();
     test_session_events_sync_conflict_offline_and_reconnect();
     test_session_error_paths_and_edge_cases();
     test_overlong_stdin_and_auth_timeout();
+    test_session_w3_commands();
     return 0;
 }

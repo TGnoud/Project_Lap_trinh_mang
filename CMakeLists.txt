@@ -260,4 +260,13 @@ if(BUILD_TESTING)
     add_test(NAME audit.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/audit_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(audit.tcp PROPERTIES LABELS w3 TIMEOUT 45)
+
+    add_test(NAME contract.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/contract_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(contract.tcp PROPERTIES LABELS w3 TIMEOUT 45)
+
+    add_test(NAME cli.e2e_w3 COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/e2e_w3_cases.py"
+        "$<TARGET_FILE:place_server>" "$<TARGET_FILE:place_cli>")
+    set_tests_properties(cli.e2e_w3 PROPERTIES LABELS w3 TIMEOUT 60)
 endif()
