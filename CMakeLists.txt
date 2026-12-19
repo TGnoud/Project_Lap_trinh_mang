@@ -269,4 +269,14 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/e2e_w3_cases.py"
         "$<TARGET_FILE:place_server>" "$<TARGET_FILE:place_cli>")
     set_tests_properties(cli.e2e_w3 PROPERTIES LABELS w3 TIMEOUT 60)
+
+    add_executable(place_error_paths_test tests/unit/error_paths_test.c)
+    target_link_libraries(place_error_paths_test PRIVATE place_service)
+    target_compile_options(place_error_paths_test PRIVATE -UNDEBUG)
+    target_link_options(place_error_paths_test PRIVATE -Wl,--wrap=time)
+    add_test(NAME errors.unit COMMAND place_error_paths_test)
+    set_tests_properties(errors.unit PROPERTIES LABELS "w4;unit" TIMEOUT 15)
+
+    add_test(NAME config.server_bad_db COMMAND place_server --port 0 --db /tmp)
+    set_tests_properties(config.server_bad_db PROPERTIES LABELS w4 WILL_FAIL TRUE TIMEOUT 10)
 endif()

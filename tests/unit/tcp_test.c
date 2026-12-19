@@ -15,6 +15,7 @@
 
 static bool interrupt_poll;
 static bool timeout_poll;
+static bool fail_poll;
 
 int __real_poll(struct pollfd *fds, nfds_t count, int milliseconds);
 
@@ -31,6 +32,12 @@ int __wrap_poll(struct pollfd *fds, nfds_t count, int milliseconds) {
         assert(milliseconds > 0 && milliseconds <= 5000);
         timeout_poll = false;
         return 0;
+    }
+    if (fail_poll) {
+        assert(count == 1 && fds[0].events == POLLOUT);
+        fail_poll = false;
+        errno = EIO;
+        return -1;
     }
     return __real_poll(fds, count, milliseconds);
 }
@@ -124,6 +131,9 @@ static void test_connect_deadline(void) {
     timeout_poll = true;
     assert(connect_to_server("127.0.0.1", (uint16_t)port) == -1 && errno == ETIMEDOUT);
     assert(!interrupt_poll && !timeout_poll);
+    fail_poll = true;
+    assert(connect_to_server("127.0.0.1", (uint16_t)port) == -1 && errno == EIO);
+    assert(!fail_poll);
     assert(open_fd_count() == before);
     assert(close(listener) == 0);
 }
