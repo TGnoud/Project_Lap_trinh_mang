@@ -173,7 +173,8 @@ static struct json_object *auth_reply(AccountWorkerContext *worker, const Dispat
         reply = account_session_response(request->id, &session,
                                          request->command == COMMAND_LOGIN ? token : NULL);
     } else {
-        if (request->command == COMMAND_RESUME && session.user_id > 0) {
+        if ((request->command == COMMAND_LOGIN || request->command == COMMAND_RESUME) &&
+            session.user_id > 0) {
             metadata.user_id = session.user_id;
         }
         account_reject(worker->db, &metadata, status);

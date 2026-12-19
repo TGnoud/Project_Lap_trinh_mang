@@ -249,4 +249,15 @@ if(BUILD_TESTING)
     add_test(NAME inbox_push.tcp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/inbox_push_cases.py" "$<TARGET_FILE:place_server>")
     set_tests_properties(inbox_push.tcp PROPERTIES LABELS w3 TIMEOUT 60)
+
+    add_executable(place_audit_test tests/unit/audit_test.c)
+    target_link_libraries(place_audit_test PRIVATE place_service)
+    target_compile_options(place_audit_test PRIVATE -UNDEBUG)
+    target_link_options(place_audit_test PRIVATE -Wl,--wrap=time)
+    add_test(NAME audit.unit COMMAND place_audit_test)
+    set_tests_properties(audit.unit PROPERTIES LABELS "w3;unit" TIMEOUT 15)
+
+    add_test(NAME audit.tcp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tcp/audit_cases.py" "$<TARGET_FILE:place_server>")
+    set_tests_properties(audit.tcp PROPERTIES LABELS w3 TIMEOUT 45)
 endif()

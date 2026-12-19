@@ -130,10 +130,12 @@ DbStatus account_insert_audit(sqlite3 *db, const AccountRequest *request, const 
     }
     const int identity = request->user_id > 0 ? sqlite3_bind_int64(stmt, 2, request->user_id)
                                               : sqlite3_bind_null(stmt, 2);
+    const int req_id = request->request_id != NULL && request->request_id_size > 0
+        ? sqlite3_bind_text(stmt, 3, request->request_id, request->request_id_size, SQLITE_STATIC)
+        : sqlite3_bind_null(stmt, 3);
     DbStatus status = DB_ERROR;
-    if (identity == SQLITE_OK &&
+    if (identity == SQLITE_OK && req_id == SQLITE_OK &&
         sqlite3_bind_text(stmt, 1, utc, -1, SQLITE_STATIC) == SQLITE_OK &&
-        sqlite3_bind_text(stmt, 3, request->request_id, request->request_id_size, SQLITE_STATIC) == SQLITE_OK &&
         sqlite3_bind_int64(stmt, 4, (sqlite3_int64)request->connection_id) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 5, request->action, -1, SQLITE_STATIC) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 6, result_code, -1, SQLITE_STATIC) == SQLITE_OK) {
